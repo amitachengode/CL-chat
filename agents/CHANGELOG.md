@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Project scaffold with `agents/` documentation (AGENT, DESIGN, ROADMAP, CHANGELOG).
+- Connection-code generation, parsing, normalization, and hashing (`src/net/code.rs`).
+- Versioned wire protocol with length-prefixed JSON framing (`src/net/protocol.rs`).
+- LAN UDP broadcast discovery (`src/net/discovery.rs`) and TCP transport (`src/net/transport.rs`).
+- Network actor: channel lifecycle, handshake validation, heartbeats, grace-period eviction, zero-peer teardown (`src/net/manager.rs`).
+- Application state machine and slash commands (`src/app.rs`).
+- Ratatui/crossterm TUI with terminal-state guard (`src/ui.rs`, `src/main.rs`).
+- Unit tests (codes, protocol, framing, capacity) and loopback integration tests (`tests/integration.rs`).
+- README with multi-terminal instructions and LAN/firewall notes.
+- Same-host discovery fallback: per-instance JSON announcement files in a shared
+  local registry (`CLCHAT_DISCOVERY_DIR`, `$XDG_RUNTIME_DIR/clchat`, or
+  `~/.clchat`), so multiple instances on one machine find each other even when
+  UDP broadcast/multicast is filtered.
+- Chat input cursor movement (arrow keys, Home/End, insert mid-string).
+
+### Fixed
+
+- Channel-select footer overlapped the menu list; it now renders in its own row.
+- Long chat messages overflowed the viewport; messages are now word-wrapped.
+- Sidebar/control characters in nicknames and chat text are sanitized; chat text
+  is truncated server-side and per-member rate limiting added.
+- A superseded pending join could resolve to the wrong channel; new joins now
+  cancel stale pending joins.
+- Destroyed channels left stale discovery cache entries, so retrying a dead code
+  produced "connection refused"; the announcement cache is now purged on
+  destroy and pending joins fail fast with `ChannelDestroyed`.
+- Registry files are owner-prefixed so concurrent instances sharing the
+  directory no longer delete each other's announcements.

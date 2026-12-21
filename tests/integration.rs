@@ -1,0 +1,395 @@
+//! Loopback integration tests: full app+network flow without a TTY.
+//!
+//! Covers: username setup -> create P2P/Room -> join via LAN discovery ->
+//! chat exchange -> P2P third-joiner rejection -> last-member teardown.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use clchat::app::{App, AppState};
+use clchat::net::discovery::DiscoveryConfig;
+use clchat::net::manager::{NetCommand, NetConfig, NetEndpoints, NetEvent};
+use clchat::net::protocol::ChannelMode;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tokio::time::{timeout, Instant};
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn fast_net(bind_port: u16, announce_to: u16, local_dir: &std::path::Path) -> NetConfig {
+    NetConfig {
+        discovery: DiscoveryConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], bind_port)),
+            announce_to: SocketAddr::from(([127, 0, 0, 1], announce_to)),
+            announce_interval: Duration::from_millis(100),
+            local_dir: Some(local_dir.to_path_buf()),
+        },
+        heartbeat_interval: Duration::from_millis(200),
+        member_timeout: Duration::from_millis(800),
+        sweep_interval: Duration::from_millis(50),
+        join_wait: Duration::from_secs(3),
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(2),
+        ..Default::default()
+    }
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn type_str(app: &mut App, s: &str) {
+    for c in s.chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle_key(key(code));
+}
+
+fn set_username(app: &mut App, name: &str) {
+    type_str(app, name);
+    press(app, KeyCode::Enter);
+    assert_eq!(app.state, AppState::ChannelSelect);
+}
+
+fn select_menu(app: &mut App, idx: usize) {
+    while app.menu_index != idx {
+        press(app, KeyCode::Down);
+    }
+    press(app, KeyCode::Enter);
+}
+
+struct Node {
+    endpoints: NetEndpoints,
+    app: App,
+}
+
+impl Node {
+    async fn spawn(cfg: NetConfig, name: &str) -> Self {
+        let endpoints = NetEndpoints::spawn(cfg).await.expect("spawn net");
+        let mut app = App::new(endpoints.commands.clone());
+        set_username(&mut app, name);
+        Self { endpoints, app }
+    }
+
+    /// Receive events, feed each to the app, and return the first for which
+    /// `f` yields `Some`. Panics on timeout.
+    async fn wait_for<T>(&mut self, within: Duration, f: impl Fn(&NetEvent) -> Option<T>) -> T {
+        let deadline = Instant::now() + within;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "wait_for timed out");
+            let ev = timeout(remaining, self.endpoints.events.recv())
+                .await
+                .expect("wait_for timed out")
+                .expect("event channel closed");
+            let hit = f(&ev);
+            self.app.handle_net_event(ev);
+            if let Some(t) = hit {
+                return t;
+            }
+        }
+    }
+
+    /// Wait for `ChannelCreated`; returns (code, mode, tcp_port).
+    async fn wait_created(&mut self) -> (String, ChannelMode, u16) {
+        self.wait_for(Duration::from_secs(5), |ev| match ev {
+            NetEvent::ChannelCreated { code, mode, addr } => {
+                Some((code.clone(), *mode, addr.port()))
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    /// Wait for `Joined`; returns member count.
+    async fn wait_joined(&mut self) -> usize {
+        self.wait_for(Duration::from_secs(6), |ev| match ev {
+            NetEvent::Joined { members, .. } => Some(members.len()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Wait for a Chat event with exactly `text`; returns () on match.
+    async fn wait_chat(&mut self, text: &str) {
+        self.wait_for(Duration::from_secs(4), |ev| match ev {
+            NetEvent::Chat { text: t, .. } if t == text => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+
+    /// Wait for a JoinFailed; returns debug string of the error.
+    async fn wait_join_failed(&mut self) -> String {
+        self.wait_for(Duration::from_secs(6), |ev| match ev {
+            NetEvent::JoinFailed(e) => Some(format!("{e:?}")),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn wait_destroyed(&mut self, code: &str) {
+        self.wait_for(Duration::from_secs(5), |ev| match ev {
+            NetEvent::ChannelDestroyed { code: c } if c == code => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+
+    /// Flush all pending events into the app without asserting on them.
+    fn drain(&mut self) {
+        while let Ok(ev) = self.endpoints.events.try_recv() {
+            self.app.handle_net_event(ev);
+        }
+    }
+}
+
+#[tokio::test]
+async fn p2p_full_lifecycle() {
+    let host_disco = free_port();
+    let joiner_disco = free_port();
+    let third_disco = free_port();
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path();
+
+    // Host announces to the joiner's discovery port (deterministic unicast).
+    let mut host = Node::spawn(fast_net(host_disco, joiner_disco, local), "alice").await;
+    let mut joiner = Node::spawn(fast_net(joiner_disco, joiner_disco, local), "bob").await;
+    let mut third = Node::spawn(fast_net(third_disco, third_disco, local), "carol").await;
+
+    // 1. Host creates a P2P channel and self-joins.
+    select_menu(&mut host.app, 1);
+    let (code, mode, tcp_port) = host.wait_created().await;
+    assert!(code.starts_with("P2-"), "code={code}");
+    assert_eq!(mode, ChannelMode::P2p);
+    let members = host.wait_joined().await;
+    assert_eq!(members, 1);
+    assert_eq!(host.app.state, AppState::P2pChat);
+    assert_eq!(host.app.chat.code, code);
+    host.drain();
+    joiner.drain();
+    third.drain();
+
+    // 2. Joiner types the code; discovery resolves it on the LAN.
+    select_menu(&mut joiner.app, 2); // Join by Code
+    type_str(&mut joiner.app, &code);
+    press(&mut joiner.app, KeyCode::Enter);
+    let members = joiner.wait_joined().await;
+    assert_eq!(members, 2);
+    assert_eq!(joiner.app.state, AppState::P2pChat);
+    host.drain();
+    joiner.drain();
+
+    // 3. Exchange messages in both directions.
+    type_str(&mut host.app, "hello bob");
+    press(&mut host.app, KeyCode::Enter);
+    joiner.wait_chat("hello bob").await;
+    host.drain(); // drop host's own echo
+    joiner.drain();
+
+    type_str(&mut joiner.app, "hi alice");
+    press(&mut joiner.app, KeyCode::Enter);
+    host.wait_chat("hi alice").await;
+    host.drain();
+    joiner.drain();
+
+    assert_eq!(host.app.chat.members.len(), 2);
+    assert_eq!(joiner.app.chat.members.len(), 2);
+
+    // 4. Third joiner is rejected: P2P cap is 2.
+    let _ = third
+        .endpoints
+        .commands
+        .send(NetCommand::JoinDirect {
+            code: code.clone(),
+            nickname: "carol".into(),
+            addr: SocketAddr::from(([127, 0, 0, 1], tcp_port)),
+        })
+        .await;
+    let fail = third.wait_join_failed().await;
+    assert!(
+        fail.contains("ChannelFull"),
+        "expected ChannelFull, got {fail}"
+    );
+    assert_eq!(third.app.state, AppState::ChannelSelect);
+
+    // 5. Joiner leaves; host remains sole member — channel stays alive.
+    type_str(&mut joiner.app, "/leave");
+    press(&mut joiner.app, KeyCode::Enter);
+    assert_eq!(joiner.app.state, AppState::ChannelSelect);
+    host.wait_for(Duration::from_secs(4), |ev| match ev {
+        NetEvent::System { text, .. } if text.contains("left") => Some(()),
+        NetEvent::MembersChanged { members } if members.len() == 1 => Some(()),
+        _ => None,
+    })
+    .await;
+    host.drain();
+
+    // Channel still accepts? No — P2P cap is 2 and one slot is free, so a new
+    // joiner WOULD be admitted. Skip that; proceed to final teardown.
+
+    // 6. Host leaves -> zero members -> channel destroyed.
+    type_str(&mut host.app, "/leave");
+    press(&mut host.app, KeyCode::Enter);
+    assert_eq!(host.app.state, AppState::ChannelSelect);
+    host.wait_destroyed(&code).await;
+
+    // 7. A fresh join attempt now fails (listener is gone).
+    let _ = third
+        .endpoints
+        .commands
+        .send(NetCommand::JoinDirect {
+            code,
+            nickname: "carol".into(),
+            addr: SocketAddr::from(([127, 0, 0, 1], tcp_port)),
+        })
+        .await;
+    let fail = third.wait_join_failed().await;
+    assert!(
+        !fail.contains("ChannelFull"),
+        "channel should be gone, got {fail}"
+    );
+}
+
+#[tokio::test]
+async fn room_chat_fanout() {
+    let host_disco = free_port();
+    let joiner_disco = free_port();
+    let joiner2_disco = free_port();
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path();
+
+    let mut host = Node::spawn(fast_net(host_disco, joiner_disco, local), "alice").await;
+    let mut j1 = Node::spawn(fast_net(joiner_disco, joiner_disco, local), "bob").await;
+    let mut j2 = Node::spawn(fast_net(joiner2_disco, joiner2_disco, local), "carol").await;
+
+    // Host creates a room.
+    select_menu(&mut host.app, 0);
+    let (code, mode, tcp_port) = host.wait_created().await;
+    assert!(code.starts_with("RM-"), "code={code}");
+    assert_eq!(mode, ChannelMode::Room);
+    host.wait_joined().await;
+    host.drain();
+
+    // j1 joins via discovery.
+    select_menu(&mut j1.app, 2);
+    type_str(&mut j1.app, &code);
+    press(&mut j1.app, KeyCode::Enter);
+    assert_eq!(j1.wait_joined().await, 2);
+    assert_eq!(j1.app.state, AppState::RoomChat);
+    host.drain();
+    j1.drain();
+
+    // j2 joins directly (second discovery listener can't share the port).
+    let _ = j2
+        .endpoints
+        .commands
+        .send(NetCommand::JoinDirect {
+            code: code.clone(),
+            nickname: "carol".into(),
+            addr: SocketAddr::from(([127, 0, 0, 1], tcp_port)),
+        })
+        .await;
+    assert_eq!(j2.wait_joined().await, 3);
+    host.drain();
+    j1.drain();
+    j2.drain();
+
+    // Fan-out: host message reaches both joiners.
+    type_str(&mut host.app, "room hello");
+    press(&mut host.app, KeyCode::Enter);
+    j1.wait_chat("room hello").await;
+    j2.wait_chat("room hello").await;
+    host.drain();
+    j1.drain();
+    j2.drain();
+
+    // j2 message reaches host and j1.
+    type_str(&mut j2.app, "hi room");
+    press(&mut j2.app, KeyCode::Enter);
+    host.wait_chat("hi room").await;
+    j1.wait_chat("hi room").await;
+
+    // Rosters agree.
+    host.drain();
+    j1.drain();
+    j2.drain();
+    assert_eq!(host.app.chat.members.len(), 3);
+    assert_eq!(j1.app.chat.members.len(), 3);
+    assert_eq!(j2.app.chat.members.len(), 3);
+}
+
+#[tokio::test]
+async fn bad_code_and_unknown_channel() {
+    let a = free_port();
+    let b = free_port();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut node = Node::spawn(fast_net(a, b, tmp.path()), "dave").await;
+
+    // Invalid code format -> InvalidCode.
+    select_menu(&mut node.app, 2);
+    type_str(&mut node.app, "garbage");
+    press(&mut node.app, KeyCode::Enter);
+    let fail = node.wait_join_failed().await;
+    assert!(fail.contains("InvalidCode"), "{fail}");
+
+    // Well-formed but nonexistent code -> NotFound after discovery timeout.
+    select_menu(&mut node.app, 2);
+    type_str(&mut node.app, "RM-AAAA-AAA");
+    press(&mut node.app, KeyCode::Enter);
+    let fail = node.wait_join_failed().await;
+    assert!(fail.contains("NotFound"), "{fail}");
+}
+
+#[tokio::test]
+async fn abrupt_disconnect_evicts_after_grace() {
+    let host_disco = free_port();
+    let joiner_disco = free_port();
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path();
+
+    let mut host = Node::spawn(fast_net(host_disco, joiner_disco, local), "alice").await;
+    let mut joiner = Node::spawn(fast_net(joiner_disco, joiner_disco, local), "bob").await;
+
+    select_menu(&mut host.app, 1);
+    let (code, _, _) = host.wait_created().await;
+    host.wait_joined().await;
+    host.drain();
+
+    select_menu(&mut joiner.app, 2);
+    type_str(&mut joiner.app, &code);
+    press(&mut joiner.app, KeyCode::Enter);
+    joiner.wait_joined().await;
+    host.drain();
+    joiner.drain();
+
+    // Abruptly drop the joiner's whole network stack. The actor shuts down,
+    // its sockets close, and the host sees the member disappear — either via
+    // a Leave/close frame or, for a truly silent peer, via heartbeat timeout
+    // (member_timeout = 800ms in fast_net). Either path must evict.
+    drop(joiner.app);
+    drop(joiner.endpoints);
+
+    // Host should evict the gone member and emit MembersChanged(1).
+    host.wait_for(Duration::from_secs(5), |ev| match ev {
+        NetEvent::System { text, .. } if text.contains("timed out") || text.contains("left") => {
+            Some(())
+        }
+        NetEvent::MembersChanged { members } if members.len() == 1 => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Channel still alive with host as sole member (not destroyed).
+    host.drain();
+    assert_eq!(host.app.state, AppState::P2pChat);
+    assert!(host.app.chat.connected);
+}

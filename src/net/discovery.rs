@@ -1,0 +1,295 @@
+//! LAN discovery: UDP broadcast announcements plus a same-host file registry.
+//!
+//! Each active channel periodically announces itself; joiners listen for an
+//! announcement whose `code_hash` matches the code they typed. No manual IP
+//! entry is required. The raw connection code is never broadcast — only its
+//! hash.
+//!
+//! Two transports feed the same announcement stream:
+//! - **UDP** to `announce_to` (broadcast in production) for real LANs.
+//! - **Local registry**: announcement JSON files in a shared directory, so
+//!   multiple clchat instances on the *same machine* discover each other even
+//!   when broadcast/multicast is filtered (AP isolation, firewalls, sandboxed
+//!   networks). Files carry a timestamp and are ignored/removed when stale.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::fs;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::time::{self, MissedTickBehavior};
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use super::protocol::ChannelMode;
+
+/// UDP port used for discovery announcements in production.
+pub const DISCOVERY_PORT: u16 = 47820;
+
+/// How stale a registry file may be before it is ignored and deleted.
+const REGISTRY_TTL_SECS: u64 = 15;
+/// How often the registry directory is scanned.
+const REGISTRY_SCAN: Duration = Duration::from_millis(500);
+
+/// How discovery sockets are bound and where announcements are sent.
+///
+/// In production: bind `0.0.0.0:47820`, announce to `255.255.255.255:47820`.
+/// Tests can point `announce_to` at a unicast loopback address to stay
+/// deterministic.
+#[derive(Debug, Clone)]
+pub struct DiscoveryConfig {
+    /// Local address/port the discovery socket binds (receives announcements).
+    pub bind_addr: SocketAddr,
+    /// Where announcements are sent (broadcast in production, unicast in tests).
+    pub announce_to: SocketAddr,
+    /// How often local announcements are (re)sent.
+    pub announce_interval: Duration,
+    /// Directory for same-host announcement files. `None` disables the
+    /// local registry.
+    pub local_dir: Option<PathBuf>,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: SocketAddr::from(([0, 0, 0, 0], DISCOVERY_PORT)),
+            announce_to: SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT)),
+            announce_interval: Duration::from_millis(1500),
+            local_dir: Some(default_local_dir()),
+        }
+    }
+}
+
+/// Default per-user registry directory: `$XDG_RUNTIME_DIR/clchat` when
+/// available (tmpfs, cleared on reboot), else `~/.clchat`.
+pub fn default_local_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CLCHAT_DISCOVERY_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+        return PathBuf::from(rt).join("clchat");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".clchat");
+    }
+    std::env::temp_dir().join("clchat")
+}
+
+/// A single channel announcement heard on the LAN (or local registry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Announcement {
+    pub channel_id: Uuid,
+    /// Hash of the connection code — the raw code is never broadcast.
+    pub code_hash: String,
+    pub mode: ChannelMode,
+    /// TCP endpoint (`ip:port`) joiners should connect to.
+    pub addr: SocketAddr,
+    pub member_count: u32,
+    /// Unix seconds when the announcing host sent this.
+    pub ts: u64,
+}
+
+/// Handle to the discovery task.
+pub struct Discovery {
+    /// Send the current set of locally-hosted channel announcements.
+    /// The task re-broadcasts them every `announce_interval`.
+    pub update_tx: mpsc::Sender<Vec<Announcement>>,
+    /// Stream of announcements heard from other hosts (and our own).
+    pub events: mpsc::Receiver<Announcement>,
+}
+
+/// Spawn the discovery task (UDP socket + optional local registry scanner).
+pub async fn spawn(config: DiscoveryConfig) -> std::io::Result<Discovery> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_broadcast(true)?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.bind(&config.bind_addr.into())?;
+    socket.set_nonblocking(true)?;
+    let udp = UdpSocket::from_std(socket.into())?;
+
+    let (update_tx, mut update_rx) = mpsc::channel::<Vec<Announcement>>(16);
+    let (event_tx, event_rx) = mpsc::channel::<Announcement>(256);
+
+    // Local registry scanner: reads announcement files written by other
+    // clchat instances on this machine.
+    if let Some(dir) = config.local_dir.clone() {
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            registry_scan_loop(dir, tx).await;
+        });
+    }
+
+    tokio::spawn(async move {
+        let mut announcements: Vec<Announcement> = Vec::new();
+        let mut buf = vec![0u8; 2048];
+        let mut tick = time::interval(config.announce_interval);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                Some(list) = update_rx.recv() => {
+                    announcements = list;
+                }
+                res = udp.recv_from(&mut buf) => {
+                    match res {
+                        Ok((len, _from)) => {
+                            match serde_json::from_slice::<Announcement>(&buf[..len]) {
+                                Ok(ann) => {
+                                    debug!(channel = %ann.channel_id, "discovery: udp announcement");
+                                    let _ = event_tx.try_send(ann);
+                                }
+                                Err(e) => debug!("discovery: bad announcement: {e}"),
+                            }
+                        }
+                        Err(e) => warn!("discovery: recv error: {e}"),
+                    }
+                }
+                _ = tick.tick() => {
+                    // Exit when the actor is gone (all update senders dropped).
+                    if update_rx.is_closed() {
+                        break;
+                    }
+                    for ann in &announcements {
+                        let payload = match serde_json::to_vec(ann) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                warn!("discovery: encode announcement: {e}");
+                                continue;
+                            }
+                        };
+                        if let Err(e) = udp.send_to(&payload, config.announce_to).await {
+                            debug!("discovery: announce send failed: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(Discovery {
+        update_tx,
+        events: event_rx,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Local file registry (same-host discovery)
+// ---------------------------------------------------------------------------
+
+/// Periodically scan `dir` for `*.json` announcement files and forward fresh
+/// ones into the event stream. Stale files are deleted.
+async fn registry_scan_loop(dir: PathBuf, event_tx: mpsc::Sender<Announcement>) {
+    if fs::create_dir_all(&dir).await.is_err() {
+        warn!("discovery: cannot create registry dir {dir:?}");
+        return;
+    }
+    let mut tick = time::interval(REGISTRY_SCAN);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let now = now_ts();
+    loop {
+        tick.tick().await;
+        let mut entries = match fs::read_dir(&dir).await {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let meta = match entry.metadata().await {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| now.saturating_sub(d.as_secs()))
+                .unwrap_or(u64::MAX);
+            if age > REGISTRY_TTL_SECS {
+                let _ = fs::remove_file(&path).await;
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path).await else {
+                continue;
+            };
+            match serde_json::from_slice::<Announcement>(&bytes) {
+                Ok(ann) if now.saturating_sub(ann.ts) <= REGISTRY_TTL_SECS => {
+                    let _ = event_tx.try_send(ann);
+                }
+                _ => {
+                    let _ = fs::remove_file(&path).await;
+                }
+            }
+        }
+        if event_tx.is_closed() {
+            break;
+        }
+    }
+}
+
+fn now_ts() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Sync the local registry with the current channel set: write/refresh one
+/// JSON file per channel and delete files for channels that are gone.
+/// Files are named `{owner}-{channel_id}.json` and only files owned by
+/// `owner` are managed, so concurrent clchat instances sharing the directory
+/// never delete each other's announcements.
+pub async fn sync_local_registry(
+    dir: &std::path::Path,
+    owner: Uuid,
+    announcements: &[Announcement],
+) {
+    if fs::create_dir_all(dir).await.is_err() {
+        return;
+    }
+    let prefix = format!("{owner}-");
+    let live: std::collections::HashSet<String> = announcements
+        .iter()
+        .map(|a| format!("{prefix}{}", a.channel_id))
+        .collect();
+
+    // Remove stale files this instance previously wrote (destroyed channels,
+    // crashed runs of the same instance id are impossible, but belt & braces).
+    if let Ok(mut entries) = fs::read_dir(dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            if stem.starts_with(&prefix) && !live.contains(&stem) {
+                let _ = fs::remove_file(&path).await;
+            }
+        }
+    }
+
+    for ann in announcements {
+        let path = dir.join(format!("{prefix}{}.json", ann.channel_id));
+        if let Ok(payload) = serde_json::to_vec(ann) {
+            // Write-then-rename so scanners never see a partial file.
+            let tmp = dir.join(format!(".{prefix}{}.tmp", ann.channel_id));
+            if fs::write(&tmp, &payload).await.is_ok() {
+                let _ = fs::rename(&tmp, &path).await;
+            }
+        }
+    }
+}

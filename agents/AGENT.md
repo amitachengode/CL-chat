@@ -1,0 +1,43 @@
+# clchat — Agent Guide
+
+LAN-only terminal chat client/server written in Rust (`tokio` + `ratatui` + `crossterm`).
+
+## Build & Verification
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+Run the TUI with `cargo run`. See `README.md` for multi-terminal test instructions.
+
+## Hard Architecture Rules
+
+- **Never mix `ratatui` rendering with network I/O.** The TUI renders synchronously;
+  all networking lives in a dedicated tokio actor (`src/net/manager.rs`). UI and
+  network communicate **only** through bounded `tokio::sync::mpsc` channels.
+- **Always restore terminal state** (raw mode, alternate screen, cursor visibility)
+  via an RAII guard *and* a panic hook installed before the alternate screen is
+  entered (`src/main.rs`).
+- **Protocol types and version checks are isolated in `src/net/protocol.rs`.**
+  Other modules must not redefine wire types.
+- **Pure, testable functions** are required for connection-code validation
+  (`src/net/code.rs`), command parsing (`src/app.rs`), and state transitions
+  (e.g. channel admission in `src/net/channel.rs`). No I/O inside these helpers.
+- **A channel's connection code is immutable for its entire lifetime.** It is
+  generated once at creation and can never be rotated or mutated afterwards.
+- **When `active_peers == 0`** (after the grace period on abrupt disconnects),
+  the channel must be destroyed completely: listener shut down, UDP announcements
+  stopped, channel state purged. No stale resurrection.
+
+## Git Conventions
+
+- **Commit after each logical change.** Every completed fix, feature, or
+  refactor gets its own Conventional Commit before moving on to the next task —
+  do not batch unrelated changes into one commit.
+- **Conventional Commits**: `feat:`, `fix:`, `refactor:`, `docs:`, `test:` prefixes.
+- **SemVer tags** for releases (`v0.1.0`, `v0.2.0`, ...).
+
+## Doc Hygiene
+
+- Keep `agents/ROADMAP.md` checkboxes and `agents/CHANGELOG.md` updated as
+  milestones complete. `CHANGELOG.md` follows Keep a Changelog.

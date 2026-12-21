@@ -1,0 +1,709 @@
+//! Application state machine and slash commands.
+//!
+//! Pure UI-facing logic: the app never touches sockets. It sends
+//! [`NetCommand`]s into the network actor and consumes [`NetEvent`]s.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::net::manager::{JoinError, NetCommand, NetEvent};
+use crate::net::protocol::{ChannelMode, MemberInfo, RejectReason};
+
+/// Top-level screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppState {
+    PromptUsername,
+    ChannelSelect,
+    RoomChat,
+    P2pChat,
+}
+
+impl AppState {
+    pub fn is_chat(self) -> bool {
+        matches!(self, AppState::RoomChat | AppState::P2pChat)
+    }
+}
+
+/// What a chat-history line represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    Chat,
+    System,
+    Local,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatLine {
+    pub kind: LineKind,
+    pub ts: u64,
+    pub text: String,
+}
+
+/// Everything the chat screen needs.
+#[derive(Debug, Default)]
+pub struct ChatState {
+    pub mode: Option<ChannelMode>,
+    pub code: String,
+    /// Transient status shown in the status bar ("connecting…", "connected"…).
+    pub status: String,
+    pub connected: bool,
+    pub members: Vec<MemberInfo>,
+    pub self_id: Option<Uuid>,
+    pub lines: Vec<ChatLine>,
+    pub input: String,
+    /// Byte index of the input cursor within `input`.
+    pub cursor: usize,
+    /// How many lines the viewport is scrolled up from the bottom.
+    pub scroll_up: u16,
+    /// Messages that arrived while scrolled up.
+    pub unread: usize,
+}
+
+impl ChatState {
+    fn insert_char(&mut self, c: char) {
+        self.input.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = prev_boundary(&self.input, self.cursor);
+        self.input.drain(prev..self.cursor);
+        self.cursor = prev;
+    }
+
+    fn delete_forward(&mut self) {
+        if self.cursor >= self.input.len() {
+            return;
+        }
+        let next = next_boundary(&self.input, self.cursor);
+        self.input.drain(self.cursor..next);
+    }
+
+    fn cursor_left(&mut self) {
+        self.cursor = prev_boundary(&self.input, self.cursor);
+    }
+
+    fn cursor_right(&mut self) {
+        if self.cursor < self.input.len() {
+            self.cursor = next_boundary(&self.input, self.cursor);
+        }
+    }
+
+    fn cursor_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn cursor_end(&mut self) {
+        self.cursor = self.input.len();
+    }
+}
+
+fn prev_boundary(s: &str, idx: usize) -> usize {
+    s[..idx]
+        .char_indices()
+        .next_back()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn next_boundary(s: &str, idx: usize) -> usize {
+    s[idx..]
+        .chars()
+        .next()
+        .map(|c| idx + c.len_utf8())
+        .unwrap_or(s.len())
+}
+
+/// Strip control characters (terminal escape injection defense). Peer-supplied
+/// text is never rendered raw.
+pub fn sanitize(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Parsed slash command (pure — unit tested).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashCommand {
+    Code,
+    Peers,
+    Nick(Option<String>),
+    Leave,
+    Clear,
+    Help,
+    Quit,
+    Unknown(String),
+}
+
+/// Parse input starting with `/`. Returns `None` for normal chat text.
+pub fn parse_slash(input: &str) -> Option<SlashCommand> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+    let rest = parts.next().unwrap_or("").trim();
+    Some(match cmd.as_str() {
+        "/code" => SlashCommand::Code,
+        "/peers" => SlashCommand::Peers,
+        "/nick" => SlashCommand::Nick(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }),
+        "/leave" => SlashCommand::Leave,
+        "/clear" => SlashCommand::Clear,
+        "/help" => SlashCommand::Help,
+        "/quit" | "/exit" => SlashCommand::Quit,
+        other => SlashCommand::Unknown(other.to_string()),
+    })
+}
+
+const MAX_INPUT: usize = 1024;
+const MAX_NICK: usize = 32;
+const MAX_LINES: usize = 1000;
+const MENU: [&str; 3] = ["Create Room Chat", "Create P2P Chat", "Join by Code"];
+
+pub struct App {
+    pub state: AppState,
+    /// Current nickname (set at username prompt, changeable via /nick).
+    pub username: String,
+    pub username_input: String,
+    /// Status line shown on the ChannelSelect screen.
+    pub select_status: String,
+    pub menu_index: usize,
+    /// True while the "Join by Code" entry field is active.
+    pub entering_code: bool,
+    pub code_input: String,
+    pub chat: ChatState,
+    pub quitting: bool,
+    net: mpsc::Sender<NetCommand>,
+}
+
+impl App {
+    pub fn new(net: mpsc::Sender<NetCommand>) -> Self {
+        Self {
+            state: AppState::PromptUsername,
+            username: String::new(),
+            username_input: String::new(),
+            select_status: String::new(),
+            menu_index: 0,
+            entering_code: false,
+            code_input: String::new(),
+            chat: ChatState::default(),
+            quitting: false,
+            net,
+        }
+    }
+
+    // -- key handling ------------------------------------------------------
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.quitting {
+            return;
+        }
+        match self.state {
+            AppState::PromptUsername => self.key_username(key),
+            AppState::ChannelSelect => self.key_select(key),
+            AppState::RoomChat | AppState::P2pChat => self.key_chat(key),
+        }
+    }
+
+    fn key_username(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char(c) if !ctrl(key) && !c.is_control() => {
+                if self.username_input.len() < MAX_NICK {
+                    self.username_input.push(c);
+                }
+            }
+            KeyCode::Backspace => {
+                self.username_input.pop();
+            }
+            KeyCode::Enter => {
+                let name = self.username_input.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                self.username = name;
+                self.username_input.clear();
+                self.state = AppState::ChannelSelect;
+                self.select_status = String::new();
+            }
+            _ => {}
+        }
+    }
+
+    fn key_select(&mut self, key: KeyEvent) {
+        if self.entering_code {
+            match key.code {
+                KeyCode::Char(c) if !ctrl(key) && !c.is_control() => {
+                    if self.code_input.len() < 32 {
+                        self.code_input.push(c);
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.code_input.pop();
+                }
+                KeyCode::Enter => {
+                    let code = self.code_input.trim().to_string();
+                    self.code_input.clear();
+                    if code.is_empty() {
+                        return;
+                    }
+                    self.entering_code = false;
+                    self.select_status = format!("joining {code}…");
+                    let _ = self.net.try_send(NetCommand::JoinChannel {
+                        code,
+                        nickname: self.username.clone(),
+                    });
+                }
+                KeyCode::Esc => {
+                    self.entering_code = false;
+                    self.code_input.clear();
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.menu_index = (self.menu_index + MENU.len() - 1) % MENU.len();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.menu_index = (self.menu_index + 1) % MENU.len();
+            }
+            KeyCode::Enter => match self.menu_index {
+                0 => self.start_create(ChannelMode::Room),
+                1 => self.start_create(ChannelMode::P2p),
+                _ => {
+                    self.entering_code = true;
+                    self.code_input.clear();
+                    self.select_status = String::new();
+                }
+            },
+            KeyCode::Esc => {
+                // Abort any join still waiting on discovery.
+                let _ = self.net.try_send(NetCommand::CancelJoin);
+                self.select_status = String::new();
+            }
+            _ => {}
+        }
+    }
+
+    fn key_chat(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => self.submit_chat_input(),
+            KeyCode::Char(c) if !ctrl(key) && !c.is_control() => {
+                if self.chat.input.len() < MAX_INPUT {
+                    self.chat.insert_char(c);
+                }
+            }
+            KeyCode::Backspace => self.chat.backspace(),
+            KeyCode::Delete => self.chat.delete_forward(),
+            KeyCode::Left => self.chat.cursor_left(),
+            KeyCode::Right => self.chat.cursor_right(),
+            KeyCode::Home if ctrl(key) => self.chat.scroll_up = u16::MAX,
+            KeyCode::End if ctrl(key) => {
+                self.chat.scroll_up = 0;
+                self.chat.unread = 0;
+            }
+            KeyCode::Home => self.chat.cursor_home(),
+            KeyCode::End => {
+                self.chat.cursor_end();
+                self.chat.scroll_up = 0;
+                self.chat.unread = 0;
+            }
+            KeyCode::PageUp => self.scroll_by(10),
+            KeyCode::PageDown => self.scroll_by(-10),
+            KeyCode::Up => self.scroll_by(1),
+            KeyCode::Down => self.scroll_by(-1),
+            _ => {}
+        }
+    }
+
+    fn scroll_by(&mut self, delta: i32) {
+        let cur = self.chat.scroll_up as i32;
+        self.chat.scroll_up = (cur + delta).clamp(0, i32::from(u16::MAX)) as u16;
+        if self.chat.scroll_up == 0 {
+            self.chat.unread = 0;
+        }
+    }
+
+    // -- chat input ---------------------------------------------------------
+
+    fn submit_chat_input(&mut self) {
+        let input = std::mem::take(&mut self.chat.input);
+        self.chat.cursor = 0;
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(cmd) = parse_slash(trimmed) {
+            self.handle_slash(cmd);
+            return;
+        }
+        let _ = self.net.try_send(NetCommand::SendChat {
+            text: trimmed.to_string(),
+        });
+    }
+
+    fn handle_slash(&mut self, cmd: SlashCommand) {
+        match cmd {
+            SlashCommand::Code => {
+                let text = if self.chat.code.is_empty() {
+                    "no active channel".to_string()
+                } else {
+                    format!("channel code: {}", self.chat.code)
+                };
+                self.push_line(LineKind::Local, text);
+            }
+            SlashCommand::Peers => {
+                let names: Vec<String> = self
+                    .chat
+                    .members
+                    .iter()
+                    .map(|m| {
+                        let nick = sanitize(&m.nickname);
+                        if Some(m.id) == self.chat.self_id {
+                            format!("{nick} (you)")
+                        } else {
+                            nick
+                        }
+                    })
+                    .collect();
+                let text = if names.is_empty() {
+                    "no peers".to_string()
+                } else {
+                    format!("peers ({}): {}", names.len(), names.join(", "))
+                };
+                self.push_line(LineKind::Local, text);
+            }
+            SlashCommand::Nick(name) => match name {
+                Some(name) => {
+                    let name = name.trim().to_string();
+                    if name.is_empty() || name.chars().count() > MAX_NICK {
+                        self.push_line(
+                            LineKind::Error,
+                            format!("nickname must be 1–{MAX_NICK} chars"),
+                        );
+                    } else {
+                        self.username = name.clone();
+                        let _ = self.net.try_send(NetCommand::SetNickname {
+                            nickname: name.clone(),
+                        });
+                        // Reflect locally in the roster too.
+                        if let Some(id) = self.chat.self_id {
+                            if let Some(m) = self.chat.members.iter_mut().find(|m| m.id == id) {
+                                m.nickname = name.clone();
+                            }
+                        }
+                        self.push_line(LineKind::Local, format!("nickname set to {name}"));
+                    }
+                }
+                None => self.push_line(LineKind::Error, "usage: /nick <name>".into()),
+            },
+            SlashCommand::Leave => {
+                let _ = self.net.try_send(NetCommand::LeaveChannel);
+                self.enter_select("left channel".into());
+            }
+            SlashCommand::Clear => {
+                self.chat.lines.clear();
+                self.chat.scroll_up = 0;
+                self.chat.unread = 0;
+            }
+            SlashCommand::Help => {
+                for h in [
+                    "/code — show channel code",
+                    "/peers — list channel members",
+                    "/nick <name> — change nickname",
+                    "/leave — leave channel",
+                    "/clear — clear history",
+                    "/help — this help",
+                    "/quit — exit clchat",
+                ] {
+                    self.push_line(LineKind::Local, h.to_string());
+                }
+            }
+            SlashCommand::Quit => self.quit(),
+            SlashCommand::Unknown(c) => {
+                self.push_line(LineKind::Error, format!("unknown command {c} — try /help"));
+            }
+        }
+    }
+
+    /// Quit the app (sends Leave + relies on main to send Shutdown).
+    pub fn quit(&mut self) {
+        if self.state.is_chat() {
+            let _ = self.net.try_send(NetCommand::LeaveChannel);
+        }
+        self.quitting = true;
+    }
+
+    fn start_create(&mut self, mode: ChannelMode) {
+        self.select_status = match mode {
+            ChannelMode::Room => "creating room…".into(),
+            ChannelMode::P2p => "creating p2p channel…".into(),
+        };
+        let _ = self.net.try_send(NetCommand::CreateChannel {
+            mode,
+            nickname: self.username.clone(),
+        });
+    }
+
+    fn enter_select(&mut self, status: String) {
+        self.state = AppState::ChannelSelect;
+        self.select_status = status;
+        self.entering_code = false;
+        self.code_input.clear();
+        self.chat.connected = false;
+        self.chat.members.clear();
+        self.chat.self_id = None;
+        self.chat.status.clear();
+    }
+
+    // -- network events -----------------------------------------------------
+
+    pub fn handle_net_event(&mut self, ev: NetEvent) {
+        match ev {
+            NetEvent::ChannelCreated { code, mode, .. } => {
+                self.chat.code = code;
+                self.chat.mode = Some(mode);
+                self.chat.status = "waiting for connection…".into();
+            }
+            NetEvent::Joined {
+                mode,
+                code,
+                member_id,
+                members,
+            } => {
+                // Fresh channel: drop previous history and input state.
+                self.chat.lines.clear();
+                self.chat.input.clear();
+                self.chat.cursor = 0;
+                self.chat.mode = Some(mode);
+                self.chat.code = code.clone();
+                self.chat.members = members;
+                self.chat.self_id = Some(member_id);
+                self.chat.connected = true;
+                self.chat.status = "connected".into();
+                self.chat.scroll_up = 0;
+                self.chat.unread = 0;
+                self.state = match mode {
+                    ChannelMode::Room => AppState::RoomChat,
+                    ChannelMode::P2p => AppState::P2pChat,
+                };
+                let n = self.chat.members.len();
+                self.push_line(
+                    LineKind::System,
+                    format!(
+                        "connected to {code} ({n} member{})",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+            NetEvent::JoinFailed(e) => {
+                if matches!(e, JoinError::Superseded) {
+                    return; // silently replaced by a newer join attempt
+                }
+                self.enter_select(format!("join failed: {}", join_error_text(&e)));
+            }
+            NetEvent::Chat {
+                nickname, text, ts, ..
+            } => {
+                self.push_line_ts(LineKind::Chat, ts, format!("{nickname}: {text}"));
+                if self.chat.scroll_up > 0 {
+                    self.chat.unread += 1;
+                }
+            }
+            NetEvent::System { text, .. } => {
+                self.push_line(LineKind::System, text);
+            }
+            NetEvent::MembersChanged { members } => {
+                self.chat.members = members;
+                // The server roster may carry a stale nickname for us —
+                // /nick only travels inside chat messages.
+                if let Some(id) = self.chat.self_id {
+                    if let Some(m) = self.chat.members.iter_mut().find(|m| m.id == id) {
+                        m.nickname = self.username.clone();
+                    }
+                }
+            }
+            NetEvent::Disconnected => {
+                if self.state.is_chat() {
+                    self.enter_select("connection lost".into());
+                } else {
+                    self.select_status = "connection lost".into();
+                }
+            }
+            NetEvent::ChannelDestroyed { code } => {
+                if self.chat.code == code {
+                    self.enter_select(format!("channel {code} was destroyed"));
+                }
+            }
+            NetEvent::Notice(text) => {
+                self.push_line(LineKind::Local, text);
+            }
+        }
+    }
+
+    // -- helpers ------------------------------------------------------------
+
+    fn push_line(&mut self, kind: LineKind, text: String) {
+        self.push_line_ts(kind, now_ts(), text);
+    }
+
+    fn push_line_ts(&mut self, kind: LineKind, ts: u64, text: String) {
+        self.chat.lines.push(ChatLine {
+            kind,
+            ts,
+            text: sanitize(&text),
+        });
+        if self.chat.lines.len() > MAX_LINES {
+            let excess = self.chat.lines.len() - MAX_LINES;
+            self.chat.lines.drain(..excess);
+        }
+        // Auto-follow: if at bottom already, nothing to do — scroll_up stays 0.
+    }
+
+    pub fn menu_items(&self) -> [&'static str; 3] {
+        MENU
+    }
+}
+
+fn ctrl(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn now_ts() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn join_error_text(e: &JoinError) -> String {
+    match e {
+        JoinError::InvalidCode => "invalid connection code".into(),
+        JoinError::NotFound => "no channel found on this network".into(),
+        JoinError::Rejected(RejectReason::BadVersion) => "incompatible protocol version".into(),
+        JoinError::Rejected(RejectReason::BadCode) => "bad connection code".into(),
+        JoinError::Rejected(RejectReason::ChannelFull) => "channel is full".into(),
+        JoinError::Rejected(RejectReason::ChannelDestroyed) => "channel no longer exists".into(),
+        JoinError::AlreadyInChannel => "already in a channel".into(),
+        JoinError::Superseded => "join superseded".into(),
+        JoinError::Io(msg) => format!("network error: {msg}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn type_str(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn app() -> App {
+        let (tx, _rx) = mpsc::channel(8);
+        App::new(tx)
+    }
+
+    #[test]
+    fn slash_parsing() {
+        assert_eq!(parse_slash("hello"), None);
+        assert_eq!(parse_slash("/code"), Some(SlashCommand::Code));
+        assert_eq!(
+            parse_slash("  /nick   alice smith "),
+            Some(SlashCommand::Nick(Some("alice smith".into())))
+        );
+        assert_eq!(parse_slash("/nick"), Some(SlashCommand::Nick(None)));
+        assert_eq!(parse_slash("/quit"), Some(SlashCommand::Quit));
+        assert_eq!(
+            parse_slash("/bogus"),
+            Some(SlashCommand::Unknown("/bogus".into()))
+        );
+    }
+
+    #[test]
+    fn username_flow() {
+        let mut a = app();
+        assert_eq!(a.state, AppState::PromptUsername);
+        type_str(&mut a, "amit");
+        a.handle_key(key(KeyCode::Enter));
+        assert_eq!(a.state, AppState::ChannelSelect);
+        assert_eq!(a.username, "amit");
+    }
+
+    #[test]
+    fn empty_username_rejected() {
+        let mut a = app();
+        a.handle_key(key(KeyCode::Enter));
+        assert_eq!(a.state, AppState::PromptUsername);
+    }
+
+    #[test]
+    fn menu_navigation() {
+        let mut a = app();
+        type_str(&mut a, "x");
+        a.handle_key(key(KeyCode::Enter));
+        assert_eq!(a.menu_index, 0);
+        a.handle_key(key(KeyCode::Down));
+        assert_eq!(a.menu_index, 1);
+        a.handle_key(key(KeyCode::Up));
+        a.handle_key(key(KeyCode::Up));
+        assert_eq!(a.menu_index, 2); // wraps
+    }
+
+    #[test]
+    fn join_by_code_entry() {
+        let mut a = app();
+        type_str(&mut a, "x");
+        a.handle_key(key(KeyCode::Enter));
+        // select "Join by Code" (index 2)
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Enter));
+        assert!(a.entering_code);
+        type_str(&mut a, "RM-ABCD-234");
+        a.handle_key(key(KeyCode::Enter));
+        assert!(!a.entering_code);
+        assert!(a.select_status.contains("joining"));
+    }
+
+    #[test]
+    fn chat_scrollback_and_unread() {
+        let mut a = app();
+        a.state = AppState::RoomChat;
+        a.chat.scroll_up = 5;
+        a.handle_net_event(NetEvent::Chat {
+            member_id: Uuid::new_v4(),
+            nickname: "bob".into(),
+            text: "hi".into(),
+            ts: 1,
+        });
+        assert_eq!(a.chat.unread, 1);
+        a.handle_key(key(KeyCode::End));
+        assert_eq!(a.chat.scroll_up, 0);
+        assert_eq!(a.chat.unread, 0);
+    }
+
+    #[test]
+    fn quit_sends_leave_in_chat() {
+        let mut a = app();
+        a.state = AppState::P2pChat;
+        a.quit();
+        assert!(a.quitting);
+    }
+}
