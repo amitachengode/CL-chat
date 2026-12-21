@@ -236,6 +236,31 @@ async fn registry_scan_loop(dir: PathBuf, event_tx: mpsc::Sender<Announcement>) 
     }
 }
 
+/// Check whether any *fresh* registry file in `dir` announces `code_hash`.
+/// Used to reject custom codes that would collide with another clchat
+/// instance on the same host. Best-effort: unreadable files are ignored.
+pub async fn registry_has_code(dir: &std::path::Path, code_hash: &str) -> bool {
+    let Ok(mut entries) = fs::read_dir(dir).await else {
+        return false;
+    };
+    let now = now_ts();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path).await else {
+            continue;
+        };
+        if let Ok(ann) = serde_json::from_slice::<Announcement>(&bytes) {
+            if ann.code_hash == code_hash && now.saturating_sub(ann.ts) <= REGISTRY_TTL_SECS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn now_ts() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

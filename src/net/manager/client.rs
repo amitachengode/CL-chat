@@ -90,6 +90,123 @@ impl Actor {
         }
     }
 
+    // -- orphan recovery ----------------------------------------------------
+
+    /// Our connection dropped unexpectedly. Rather than reporting
+    /// `Disconnected` immediately, record the room and let [`Self::orphan_step`]
+    /// try to rejoin it (another member may re-host) or re-host it ourselves.
+    pub(super) fn orphan_room(&mut self, client: ClientConn) {
+        let mut ids: Vec<Uuid> = client.members.iter().map(|m| m.id).collect();
+        ids.sort();
+        let Some(rank) = ids.iter().position(|id| *id == client.member_id) else {
+            // We aren't even in the last roster — nothing to recover.
+            self.emit(NetEvent::Disconnected);
+            return;
+        };
+        info!(code = %client.code, rank, "connection lost — attempting room recovery");
+        self.orphan = Some(OrphanedRoom {
+            code: client.code,
+            max_capacity: client.max_capacity,
+            rank,
+            lost_at: Instant::now(),
+            next_attempt: Instant::now() + ORPHAN_BASE_DELAY + rank as u32 * ORPHAN_STAGGER,
+            attempts: 0,
+            auto_join: false,
+        });
+        self.emit(NetEvent::Reconnecting);
+    }
+
+    /// One recovery step, called from the periodic sweep. The lowest-ranked
+    /// survivor re-hosts the room once its stagger delay elapses; everyone
+    /// else (and retries) first looks for a fresh announcement of the code —
+    /// which appears as soon as anyone re-hosts — and rejoins through the
+    /// normal discovery path.
+    pub(super) async fn orphan_step(&mut self) {
+        let due = self
+            .orphan
+            .as_ref()
+            .is_some_and(|o| Instant::now() >= o.next_attempt && !o.auto_join);
+        if !due {
+            return;
+        }
+        if self
+            .orphan
+            .as_ref()
+            .is_some_and(|o| o.attempts >= ORPHAN_MAX_ATTEMPTS)
+        {
+            self.orphan = None;
+            self.emit(NetEvent::Disconnected);
+            return;
+        }
+
+        let (code, max_capacity, rank, lost_at) = {
+            let o = self.orphan.as_ref().unwrap();
+            (o.code.clone(), o.max_capacity, o.rank, o.lost_at)
+        };
+        let hash = code::hash(&code);
+        // Only an announcement received *after* the disconnect proves a live
+        // re-host — the dead host's entries linger in the cache for ANNOUNCE_TTL.
+        let announced = self
+            .seen_announcements
+            .get(&hash)
+            .is_some_and(|(seen, _)| seen.elapsed() < ANNOUNCE_TTL && *seen > lost_at);
+
+        if announced {
+            // Someone (re)hosted the room — take the normal join path.
+            if let Some(o) = self.orphan.as_mut() {
+                o.auto_join = true;
+                o.attempts += 1;
+                o.next_attempt = Instant::now() + ORPHAN_RETRY;
+            }
+            self.cancel_pending_joins();
+            self.join_by_code(&code);
+            return;
+        }
+
+        // Non-zero ranks give rank 0 a head start to re-host — but only for
+        // ORPHAN_FALLBACK_DELAY. The dead host may itself have held rank 0,
+        // in which case the lowest-ranked *survivor* must re-host instead of
+        // waiting forever.
+        if rank != 0 && lost_at.elapsed() < ORPHAN_FALLBACK_DELAY {
+            if let Some(o) = self.orphan.as_mut() {
+                o.next_attempt = Instant::now() + ORPHAN_RETRY;
+            }
+            return;
+        }
+
+        // Re-host the room ourselves. Surviving members see our fresh
+        // announcement on their next attempt and rejoin through discovery.
+        match self
+            .create_channel(max_capacity, Some(code.clone()), false)
+            .await
+        {
+            Ok((code, port, _cap)) => {
+                info!(%code, "re-hosted orphaned room");
+                let req = transport::make_handshake_req(&code, &self.nickname);
+                tasks::spawn_client_connect(
+                    SocketAddr::from(([127, 0, 0, 1], port)),
+                    req,
+                    self.inbound_tx.clone(),
+                    self.cfg.clone(),
+                );
+                // Keep `orphan` until the self-join handshake completes;
+                // mark it as an auto-join so failures retry silently.
+                if let Some(o) = self.orphan.as_mut() {
+                    o.auto_join = true;
+                    o.attempts += 1;
+                    o.next_attempt = Instant::now() + ORPHAN_RETRY;
+                }
+            }
+            Err(e) => {
+                debug!("orphan re-host failed: {e}");
+                if let Some(o) = self.orphan.as_mut() {
+                    o.attempts += 1;
+                    o.next_attempt = Instant::now() + ORPHAN_RETRY;
+                }
+            }
+        }
+    }
+
     pub(super) async fn on_client_handshake(&mut self, result: ClientHsResult) {
         match result {
             ClientHsResult::Accepted { read, write, ack } => {
@@ -103,7 +220,11 @@ impl Actor {
                     members: ack.members.clone(),
                     last_recv: Instant::now(),
                     reader,
+                    code: ack.code.clone(),
+                    max_capacity: ack.max_capacity,
                 });
+                // A successful (re)join ends orphan recovery.
+                self.orphan = None;
                 self.emit(NetEvent::Joined {
                     max_capacity: ack.max_capacity,
                     code: ack.code,
@@ -112,7 +233,17 @@ impl Actor {
                 });
             }
             ClientHsResult::Failed(e) => {
-                self.emit(NetEvent::JoinFailed(e));
+                // Auto-initiated orphan joins fail silently — the orphan
+                // scheduler retries; the user only sees Reconnecting.
+                if self.orphan.as_ref().is_some_and(|o| o.auto_join) {
+                    // Retry on the already-armed schedule; `attempts` was
+                    // counted when the join was initiated.
+                    if let Some(o) = self.orphan.as_mut() {
+                        o.auto_join = false;
+                    }
+                } else {
+                    self.emit(NetEvent::JoinFailed(e));
+                }
             }
         }
     }

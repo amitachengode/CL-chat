@@ -4,15 +4,35 @@
 use super::*;
 
 impl Actor {
+    /// Create a channel. `custom_code` selects a user-chosen vanity code
+    /// (validated + collision-checked); `None` generates a random one.
+    /// `check_remote` controls whether LAN/registry announcements count as
+    /// code collisions — orphan re-hosting passes `false` so the dead
+    /// host's stale announcements don't block recovery.
+    /// Returns `(code, tcp_port, max_capacity)` or a user-facing error.
     pub(super) async fn create_channel(
         &mut self,
         max_capacity: Option<u16>,
-    ) -> std::io::Result<(String, u16, Option<u16>)> {
+        custom_code: Option<String>,
+        check_remote: bool,
+    ) -> Result<(String, u16, Option<u16>), String> {
         // `Some(0)` is meaningless — treat it as unlimited.
         let max_capacity = max_capacity.filter(|n| *n > 0);
-        let (listener, bind_addr) = transport::bind_listener().await?;
+        let code = match custom_code {
+            // `parse` (not `parse_custom`) so orphan re-hosting can reuse a
+            // generated `RM-`/`P2-` code verbatim; it still rejects malformed
+            // reserved-prefix input like "RM-FOO".
+            Some(raw) => code::parse(&raw)
+                .map_err(|_| "invalid code — use 3–32 letters/digits/hyphens".to_string())?,
+            None => code::generate(max_capacity),
+        };
+        if self.code_in_use(&code, check_remote).await {
+            return Err("that code is already in use on this network".to_string());
+        }
+        let (listener, bind_addr) = transport::bind_listener()
+            .await
+            .map_err(|e| format!("bind failed: {e}"))?;
         let port = bind_addr.port();
-        let code = code::generate(max_capacity);
         let channel_id = Uuid::new_v4();
         let inbound_tx = self.inbound_tx.clone();
         let accept_task = tokio::spawn(tasks::accept_loop(listener, channel_id, inbound_tx));
@@ -21,7 +41,7 @@ impl Actor {
             Channel {
                 id: channel_id,
                 code_hash: code::hash(&code),
-                code,
+                code: code.clone(),
                 max_capacity,
                 tcp_port: port,
                 accept_task,
@@ -30,7 +50,33 @@ impl Actor {
             },
         );
         self.push_announcements().await;
-        Ok((self.channels[&channel_id].code.clone(), port, max_capacity))
+        Ok((code, port, max_capacity))
+    }
+
+    /// Whether `code` is already taken: by a channel we host, and — when
+    /// `check_remote` — by a fresh LAN announcement or another clchat
+    /// instance's registry file on this host. Re-hosting an orphaned room
+    /// passes `false`: the stale announcements it's replacing would
+    /// otherwise block recovery for their full TTL.
+    async fn code_in_use(&self, code: &str, check_remote: bool) -> bool {
+        if self.channels.values().any(|c| c.code == code) {
+            return true;
+        }
+        if !check_remote {
+            return false;
+        }
+        let hash = code::hash(code);
+        if self
+            .seen_announcements
+            .get(&hash)
+            .is_some_and(|(seen, _)| seen.elapsed() < ANNOUNCE_TTL)
+        {
+            return true;
+        }
+        if let Some(dir) = &self.cfg.discovery.local_dir {
+            return discovery::registry_has_code(dir, &hash).await;
+        }
+        false
     }
 
     pub(super) fn on_accepted(&mut self, channel_id: Uuid, stream: TcpStream) {

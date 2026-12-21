@@ -89,6 +89,9 @@ impl Node {
                 .await
                 .expect("wait_for timed out")
                 .expect("event channel closed");
+            if std::env::var("CLCHAT_TEST_DEBUG").is_ok() {
+                eprintln!("EV: {ev:?}");
+            }
             let hit = f(&ev);
             self.app.handle_net_event(ev);
             if let Some(t) = hit {
@@ -181,7 +184,7 @@ async fn capped_room_full_lifecycle() {
     third.drain();
 
     // 2. Joiner types the code; discovery resolves it on the LAN.
-    select_menu(&mut joiner.app, 3); // Join by Code
+    select_menu(&mut joiner.app, 4); // Join by Code
     type_str(&mut joiner.app, &code);
     press(&mut joiner.app, KeyCode::Enter);
     let members = joiner.wait_joined().await;
@@ -282,7 +285,7 @@ async fn room_chat_fanout() {
     host.drain();
 
     // j1 joins via discovery.
-    select_menu(&mut j1.app, 3);
+    select_menu(&mut j1.app, 4);
     type_str(&mut j1.app, &code);
     press(&mut j1.app, KeyCode::Enter);
     assert_eq!(j1.wait_joined().await, 2);
@@ -336,15 +339,16 @@ async fn bad_code_and_unknown_channel() {
     let tmp = tempfile::tempdir().unwrap();
     let mut node = Node::spawn(fast_net(a, b, tmp.path()), "dave").await;
 
-    // Invalid code format -> InvalidCode.
-    select_menu(&mut node.app, 3);
-    type_str(&mut node.app, "garbage");
+    // Invalid code format -> InvalidCode. ("RM-ABC" is malformed; plain
+    // slugs like "garbage" are now valid custom codes.)
+    select_menu(&mut node.app, 4);
+    type_str(&mut node.app, "RM-ABC");
     press(&mut node.app, KeyCode::Enter);
     let fail = node.wait_join_failed().await;
     assert!(fail.contains("InvalidCode"), "{fail}");
 
     // Well-formed but nonexistent code -> NotFound after discovery timeout.
-    select_menu(&mut node.app, 3);
+    select_menu(&mut node.app, 4);
     type_str(&mut node.app, "RM-AAAA-AAA");
     press(&mut node.app, KeyCode::Enter);
     let fail = node.wait_join_failed().await;
@@ -366,7 +370,7 @@ async fn abrupt_disconnect_evicts_after_grace() {
     host.wait_joined().await;
     host.drain();
 
-    select_menu(&mut joiner.app, 3);
+    select_menu(&mut joiner.app, 4);
     type_str(&mut joiner.app, &code);
     press(&mut joiner.app, KeyCode::Enter);
     joiner.wait_joined().await;
@@ -424,7 +428,7 @@ async fn limited_room_rejects_over_capacity() {
     j3.drain();
 
     // j1 joins via discovery; j2 joins directly (discovery port is taken).
-    select_menu(&mut j1.app, 3);
+    select_menu(&mut j1.app, 4);
     type_str(&mut j1.app, &code);
     press(&mut j1.app, KeyCode::Enter);
     assert_eq!(j1.wait_joined().await, 2);
@@ -470,4 +474,104 @@ async fn limited_room_rejects_over_capacity() {
     assert_eq!(host.app.chat.members.len(), 3);
     assert_eq!(j1.app.chat.members.len(), 3);
     assert_eq!(j2.app.chat.members.len(), 3);
+}
+
+#[tokio::test]
+async fn custom_code_room_and_collision() {
+    let host_disco = free_port();
+    let joiner_disco = free_port();
+    let third_disco = free_port();
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path();
+
+    let mut host = Node::spawn(fast_net(host_disco, joiner_disco, local), "alice").await;
+    let mut joiner = Node::spawn(fast_net(joiner_disco, joiner_disco, local), "bob").await;
+    let mut third = Node::spawn(fast_net(third_disco, third_disco, local), "carol").await;
+
+    // Host creates a room with a custom code: menu 3 -> code -> blank limit.
+    select_menu(&mut host.app, 3);
+    type_str(&mut host.app, "my-room");
+    press(&mut host.app, KeyCode::Enter);
+    press(&mut host.app, KeyCode::Enter); // blank capacity = unlimited
+    let (code, max_capacity, _) = host.wait_created().await;
+    assert_eq!(code, "MY-ROOM");
+    assert_eq!(max_capacity, None);
+    host.wait_joined().await;
+    host.drain();
+
+    // Joiner connects using the custom code (registry discovery).
+    select_menu(&mut joiner.app, 4);
+    type_str(&mut joiner.app, "my-room");
+    press(&mut joiner.app, KeyCode::Enter);
+    assert_eq!(joiner.wait_joined().await, 2);
+    host.drain();
+    joiner.drain();
+
+    // A third instance cannot grab the same code — collision is detected
+    // via the shared same-host registry even without seeing announcements.
+    select_menu(&mut third.app, 3);
+    type_str(&mut third.app, "MY-ROOM");
+    press(&mut third.app, KeyCode::Enter);
+    press(&mut third.app, KeyCode::Enter);
+    third
+        .wait_for(Duration::from_secs(5), |ev| match ev {
+            NetEvent::CreateFailed(e) => Some(e.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(third.app.state, AppState::ChannelSelect);
+}
+
+#[tokio::test]
+async fn host_death_rehosts_room() {
+    let host_disco = free_port();
+    let joiner_disco = free_port();
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path();
+
+    let mut host = Node::spawn(fast_net(host_disco, joiner_disco, local), "alice").await;
+    let mut joiner = Node::spawn(fast_net(joiner_disco, joiner_disco, local), "bob").await;
+
+    select_menu(&mut host.app, 0);
+    let (code, _, tcp_port) = host.wait_created().await;
+    host.wait_joined().await;
+    host.drain();
+
+    let _ = joiner
+        .endpoints
+        .commands
+        .send(NetCommand::JoinDirect {
+            code: code.clone(),
+            nickname: "bob".into(),
+            addr: SocketAddr::from(([127, 0, 0, 1], tcp_port)),
+        })
+        .await;
+    assert_eq!(joiner.wait_joined().await, 2);
+    joiner.drain();
+
+    // Simulate the host process exiting: dropping the whole node closes
+    // every channel handle (the app holds a command-sender clone too), so
+    // the actor stops, the listener dies, and member sockets close.
+    drop(host);
+
+    // The surviving member detects the drop, then — as the lowest-ranked
+    // (only) survivor — re-hosts the room and rejoins it automatically.
+    joiner
+        .wait_for(Duration::from_secs(20), |ev| match ev {
+            NetEvent::Joined { code: c, .. } if *c == code => Some(()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(joiner.app.state, AppState::Chat);
+    assert_eq!(joiner.app.chat.code, code);
+    assert!(joiner.app.chat.connected);
+    joiner.drain();
+
+    // The re-hosted room still works: a new joiner resolves the (new)
+    // listen address through discovery and connects.
+    let mut third = Node::spawn(fast_net(free_port(), free_port(), local), "carol").await;
+    select_menu(&mut third.app, 4);
+    type_str(&mut third.app, &code);
+    press(&mut third.app, KeyCode::Enter);
+    assert_eq!(third.wait_joined().await, 2);
 }

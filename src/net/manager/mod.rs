@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::channel;
@@ -70,9 +70,11 @@ impl Default for NetConfig {
 pub enum NetCommand {
     /// Create and host a new room, then connect to it locally.
     /// `max_capacity`: `None` = unlimited, `Some(n)` = capped at `n` members.
+    /// `custom_code`: `Some` = user-chosen vanity code, `None` = generated.
     CreateChannel {
         max_capacity: Option<u16>,
         nickname: String,
+        custom_code: Option<String>,
     },
     /// Resolve `code` via LAN discovery and join it.
     JoinChannel { code: String, nickname: String },
@@ -129,6 +131,11 @@ pub enum NetEvent {
     },
     /// A join attempt failed.
     JoinFailed(JoinError),
+    /// Channel creation failed (bad custom code, code in use, bind error).
+    CreateFailed(String),
+    /// Our connection dropped unexpectedly; the actor is attempting to
+    /// rejoin (or re-host) the room automatically.
+    Reconnecting,
     /// A chat message arrived.
     Chat {
         member_id: Uuid,
@@ -245,6 +252,32 @@ struct ClientConn {
     members: Vec<MemberInfo>,
     last_recv: Instant,
     reader: JoinHandle<()>,
+    /// Room code + capacity from the handshake ack — needed to rejoin or
+    /// re-host if this connection drops unexpectedly.
+    code: String,
+    max_capacity: Option<u16>,
+}
+
+/// A room we were disconnected from unexpectedly. The actor tries to rejoin
+/// it (someone else re-hosted) or re-host it ourselves (lowest-ranked
+/// survivor), so the room survives the original host's process exiting.
+struct OrphanedRoom {
+    code: String,
+    max_capacity: Option<u16>,
+    /// Position of ourselves in the last seen roster (sorted by member id).
+    /// Only rank 0 re-hosts the room; higher ranks wait and rejoin.
+    rank: usize,
+    /// When the connection dropped — announcements seen *after* this moment
+    /// come from a live re-host, not the dead host's stale cache entry.
+    lost_at: Instant,
+    /// When the next recovery attempt is due. Rank-staggered at creation:
+    /// the lowest-ranked survivor re-hosts first, others rejoin after.
+    next_attempt: Instant,
+    /// Recovery attempts made so far.
+    attempts: u32,
+    /// True while an auto-initiated join is in flight (its failure should
+    /// be retried silently, not surfaced as `JoinFailed`).
+    auto_join: bool,
 }
 
 /// A server-side TCP connection that has been accepted but not yet
@@ -320,6 +353,8 @@ struct Actor {
     /// code_hash -> (last seen, announcement)
     seen_announcements: HashMap<String, (Instant, Announcement)>,
     client: Option<ClientConn>,
+    /// Room we lost unexpectedly and are trying to recover.
+    orphan: Option<OrphanedRoom>,
     last_beat: Instant,
 }
 
@@ -331,6 +366,15 @@ const MAX_PENDING_CONNS: usize = 128;
 const MAX_SEEN_ANNOUNCEMENTS: usize = 4096;
 /// Max chat messages per member per second (sliding window).
 const CHAT_RATE_LIMIT: usize = 10;
+/// Orphaned-room recovery: first attempt after ~0.8s + rank stagger, retries
+/// every 2s, give up after ~60s.
+const ORPHAN_BASE_DELAY: Duration = Duration::from_millis(800);
+const ORPHAN_STAGGER: Duration = Duration::from_millis(1500);
+const ORPHAN_RETRY: Duration = Duration::from_secs(2);
+/// How long non-zero ranks wait for rank 0's re-host announcement before
+/// re-hosting themselves (covers the dead host holding rank 0).
+const ORPHAN_FALLBACK_DELAY: Duration = Duration::from_secs(5);
+const ORPHAN_MAX_ATTEMPTS: u32 = 30;
 
 impl Actor {
     #[allow(clippy::too_many_arguments)]
@@ -360,6 +404,7 @@ impl Actor {
             pending_joins: Vec::new(),
             seen_announcements: HashMap::new(),
             client: None,
+            orphan: None,
             last_beat: Instant::now(),
         }
     }
@@ -390,6 +435,12 @@ impl Actor {
     }
 
     async fn shutdown(&mut self) {
+        // Remove our registry announcement files immediately — otherwise
+        // same-host peers keep "seeing" this instance's channels as alive
+        // for the full registry TTL and try to join dead addresses.
+        if let Some(dir) = &self.cfg.discovery.local_dir {
+            discovery::sync_local_registry(dir, self.instance_id, &[]).await;
+        }
         for (_, ch) in self.channels.drain() {
             ch.accept_task.abort();
             for (_, m) in ch.members {
@@ -408,13 +459,17 @@ impl Actor {
 
     /// Returns false when the actor should shut down.
     async fn handle_command(&mut self, cmd: NetCommand) -> bool {
-        // Any new channel action supersedes joins still waiting on discovery.
+        // Any new channel action supersedes joins still waiting on discovery
+        // and abandons orphan recovery (the user moved on deliberately).
         match &cmd {
             NetCommand::CreateChannel { .. }
             | NetCommand::JoinChannel { .. }
             | NetCommand::JoinDirect { .. }
             | NetCommand::LeaveChannel
-            | NetCommand::Shutdown => self.cancel_pending_joins(),
+            | NetCommand::Shutdown => {
+                self.cancel_pending_joins();
+                self.orphan = None;
+            }
             NetCommand::CancelJoin => self.cancel_pending_joins(),
             _ => {}
         }
@@ -422,13 +477,14 @@ impl Actor {
             NetCommand::CreateChannel {
                 max_capacity,
                 nickname,
+                custom_code,
             } => {
                 self.nickname = nickname;
                 if self.client.is_some() {
                     self.emit(NetEvent::JoinFailed(JoinError::AlreadyInChannel));
                     return true;
                 }
-                match self.create_channel(max_capacity).await {
+                match self.create_channel(max_capacity, custom_code, true).await {
                     Ok((code, port, cap)) => {
                         self.emit(NetEvent::ChannelCreated {
                             code: code.clone(),
@@ -446,9 +502,7 @@ impl Actor {
                     }
                     Err(e) => {
                         warn!("create channel failed: {e}");
-                        self.emit(NetEvent::JoinFailed(JoinError::Io(format!(
-                            "bind failed: {e}"
-                        ))));
+                        self.emit(NetEvent::CreateFailed(e));
                     }
                 }
             }
@@ -519,8 +573,8 @@ impl Actor {
             Inbound::ClientHandshake(result) => self.on_client_handshake(result).await,
             Inbound::ClientFrame(env) => self.on_client_frame(env),
             Inbound::ClientClosed => {
-                if self.client.take().is_some() {
-                    self.emit(NetEvent::Disconnected);
+                if let Some(client) = self.client.take() {
+                    self.orphan_room(client);
                 }
             }
         }
@@ -570,14 +624,20 @@ impl Actor {
             self.destroy_channel(id);
         }
 
-        // Client-side silence => assume dead connection.
+        // Orphaned-room recovery: rejoin a re-hosted room or re-host it
+        // ourselves once our rank's stagger delay has elapsed.
+        self.orphan_step().await;
+
+        // Client-side silence => assume dead connection (only when not
+        // already orphaned — ClientClosed handles that path).
         let client_dead = self
             .client
             .as_ref()
             .is_some_and(|c| now.duration_since(c.last_recv) > timeout);
         if client_dead {
-            self.cleanup_client();
-            self.emit(NetEvent::Disconnected);
+            if let Some(client) = self.client.take() {
+                self.orphan_room(client);
+            }
         }
 
         // Expire stale announcement cache entries.

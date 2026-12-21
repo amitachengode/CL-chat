@@ -64,17 +64,26 @@ pub fn normalize(input: &str) -> String {
         .collect()
 }
 
+/// True when the normalized code uses a reserved generated-code prefix.
+/// Custom codes may not use `RM-`/`P2-` — those namespaces belong to
+/// [`generate`].
+fn has_reserved_prefix(normalized: &str) -> bool {
+    normalized.starts_with("RM-") || normalized.starts_with("P2-")
+}
+
 /// Parse and normalize a user-entered code, returning the canonical code.
-/// Both `RM-` and `P2-` prefixes are accepted — they are cosmetic markers of
-/// the room's capacity, not separate channel kinds.
+///
+/// Two accepted shapes:
+/// - **Generated codes** (`RM-XXXX-XXX` / `P2-XXXX-XXX`): strict format.
+/// - **Custom codes**: any 3–32 char slug of `A-Z`/`0-9`/`-` (see
+///   [`parse_custom`]) that does not use the reserved prefixes.
 pub fn parse(input: &str) -> Result<String, CodeError> {
     let normalized = normalize(input);
     if normalized.is_empty() {
         return Err(CodeError::Empty);
     }
-    match normalized.get(..2) {
-        Some(ROOM_PREFIX) | Some(P2P_PREFIX) => {}
-        _ => return Err(CodeError::UnknownPrefix),
+    if !has_reserved_prefix(&normalized) {
+        return parse_custom(&normalized);
     }
     if normalized.len() != 2 + 1 + BODY_LEN + 1 || normalized.as_bytes()[2] != b'-' {
         return Err(CodeError::BadFormat);
@@ -92,6 +101,27 @@ pub fn parse(input: &str) -> Result<String, CodeError> {
         return Err(CodeError::BadFormat);
     }
     Ok(normalized)
+}
+
+/// Parse and normalize a user-chosen ("vanity") connection code.
+///
+/// Canonical form: 3–32 chars of `A-Z`/`0-9`/`-` after normalization,
+/// alphanumeric at both ends, no double hyphens, and not using the reserved
+/// `RM-`/`P2-` prefixes.
+pub fn parse_custom(input: &str) -> Result<String, CodeError> {
+    let n = normalize(input);
+    let valid = n.len() >= 3
+        && n.len() <= 32
+        && !has_reserved_prefix(&n)
+        && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && n.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && n.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+        && !n.contains("--");
+    if valid {
+        Ok(n)
+    } else {
+        Err(CodeError::BadFormat)
+    }
 }
 
 /// Stable hash of a normalized code, used in discovery announcements so the
@@ -148,12 +178,35 @@ mod tests {
     #[test]
     fn parse_rejects_bad_input() {
         assert_eq!(parse("   "), Err(CodeError::Empty));
-        assert_eq!(parse("XX-ABCD-234"), Err(CodeError::UnknownPrefix));
         assert_eq!(parse("RM-ABC-234"), Err(CodeError::BadFormat));
         assert_eq!(parse("RM-ABCDE-234"), Err(CodeError::BadFormat));
         assert_eq!(parse("RM-ABCD-23"), Err(CodeError::BadFormat));
         assert_eq!(parse("RM-0BCD-234"), Err(CodeError::BadFormat)); // '0' not in alphabet
         assert_eq!(parse("RM-ABCD-01I"), Err(CodeError::BadFormat));
+        // Reserved prefixes can't be used as custom codes either.
+        assert_eq!(parse_custom("RM-FOO"), Err(CodeError::BadFormat));
+        assert_eq!(parse_custom("p2-bar"), Err(CodeError::BadFormat));
+    }
+
+    #[test]
+    fn parse_accepts_custom_codes() {
+        assert_eq!(parse("my-room").unwrap(), "MY-ROOM");
+        assert_eq!(parse("  game night  ").unwrap(), "GAMENIGHT");
+        assert_eq!(parse_custom("TEAM42").unwrap(), "TEAM42");
+        // Non-prefixed input that used to be UnknownPrefix is now a slug.
+        assert_eq!(parse("XX-ABCD-234").unwrap(), "XX-ABCD-234");
+    }
+
+    #[test]
+    fn parse_custom_rejects_bad_slugs() {
+        assert_eq!(parse_custom(""), Err(CodeError::BadFormat));
+        assert_eq!(parse_custom("ab"), Err(CodeError::BadFormat)); // too short
+        assert_eq!(parse_custom(&"A".repeat(33)), Err(CodeError::BadFormat)); // too long
+        assert_eq!(parse_custom("-abc"), Err(CodeError::BadFormat));
+        assert_eq!(parse_custom("abc-"), Err(CodeError::BadFormat));
+        assert_eq!(parse_custom("a--b"), Err(CodeError::BadFormat));
+        assert_eq!(parse_custom("a_b"), Err(CodeError::BadFormat));
+        assert_eq!(parse_custom("a b!"), Err(CodeError::BadFormat));
     }
 
     #[test]
