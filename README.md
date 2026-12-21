@@ -41,7 +41,7 @@ number (`2`, `5`, …); blank/`0`/`none`/`unlimited` means no limit. A 3rd joine
 to a full room gets `join failed: channel is full`.
 
 In chat: `Enter` sends, `/help` lists commands (`/code`, `/peers`, `/nick`,
-`/leave`, `/clear`, `/quit`). `PgUp`/`PgDn` scroll history, `End` jumps to
+`/leave`, `/clear`, `/align`, `/quit`). `PgUp`/`PgDn` scroll history, `End` jumps to
 latest. `Ctrl+C` quits.
 
 ## How it works
@@ -58,7 +58,7 @@ latest. `Ctrl+C` quits.
 - `src/net/manager/` — single actor owning channels/members/connections,
   split by role (`mod.rs` core + `host.rs`/`client.rs`/`announce.rs`/`tasks.rs`);
   the UI talks to it only via bounded mpsc channels.
-- `src/app.rs`, `src/ui.rs`, `src/main.rs` — state machine, rendering, and the
+- `src/app.rs`, `src/ui/`, `src/main.rs` — state machine, rendering, and the
   terminal guard (RAII + panic hook).
 
 ## LAN / firewall notes & trade-offs

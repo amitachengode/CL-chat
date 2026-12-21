@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - LAN UDP broadcast discovery (`src/net/discovery.rs`) and TCP transport (`src/net/transport.rs`).
 - Network actor: channel lifecycle, handshake validation, heartbeats, grace-period eviction, zero-peer teardown (`src/net/manager.rs`).
 - Application state machine and slash commands (`src/app.rs`).
-- Ratatui/crossterm TUI with terminal-state guard (`src/ui.rs`, `src/main.rs`).
+- Ratatui/crossterm TUI with terminal-state guard (`src/ui/`, `src/main.rs`).
 - Unit tests (codes, protocol, framing, capacity) and loopback integration tests (`tests/integration.rs`).
 - README with multi-terminal instructions and LAN/firewall notes.
 - Same-host discovery fallback: per-instance JSON announcement files in a shared
@@ -27,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.clchat`), so multiple instances on one machine find each other even when
   UDP broadcast/multicast is filtered.
 - Chat input cursor movement (arrow keys, Home/End, insert mid-string).
+- Capacity-aware message layout: self/peer color markers (`▎` gutter, cyan
+  timestamp, muted per-sender label colors), right-aligned self bubbles in
+  2-person rooms (~65% width cap, disabled under 80 columns), grouped
+  same-sender runs, centered system notices, and a `/align` (`/layout`)
+  toggle cycling auto → split → stream. `src/ui.rs` split into
+  `src/ui/{mod,layout,theme}.rs` with pure, unit-tested layout planning.
 
 ### Fixed
 

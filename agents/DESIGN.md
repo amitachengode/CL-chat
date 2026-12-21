@@ -107,5 +107,25 @@ lifetime (like its code). The former separate P2P mode was consolidated — a
 ## Visual Style
 
 Minimalist monochrome palette (white/gray) with restrained status accents:
-connected = green, error = red, unread = yellow, self/away = dim. Monospace,
+connected = green, error = red, unread = yellow, self = cyan. Monospace,
 compact blocks, no heavy chrome.
+
+### Message Layout (`src/ui/layout.rs`, `src/ui/theme.rs`)
+
+Self vs. peer messages are differentiated by restrained markers — a thin `▎`
+gutter, cyan timestamp, and (for peers) a muted deterministic sender-label
+color — never heavy row fills. Placement is capacity-aware:
+
+- **`max_capacity == 2` (private room):** self messages right-align to a
+  bubble capped at ~65% of the viewport width; peer messages stay left.
+- **Group rooms (`None` or `> 2`):** unified left-aligned stream; consecutive
+  messages from the same sender suppress the repeated `name:` label, and each
+  sender gets a deterministic muted color (`theme::sender_color`).
+- **Narrow viewports (< 80 columns):** bubbles are disabled and everything
+  falls back to full-width left-aligned text.
+- System/join/leave notices render muted and centered.
+
+`/align` (alias `/layout`) cycles the user override: `auto` (default,
+capacity-aware) → `split` → `stream`. Message bodies are word-wrapped against
+the width remaining after the prefix *before* right-aligned offsets are
+computed, so wrapped blocks never clip or overflow.

@@ -26,3 +26,4 @@
 - [x] README with multi-terminal instructions + LAN/firewall notes
 - [x] Network actor modularization (`src/net/manager/` split by role)
 - [x] Unified room model with optional `max_capacity` (P2P consolidated into capped rooms)
+- [x] Capacity-aware message alignment + sender colors (`/align` toggle, `src/ui/layout.rs`)
