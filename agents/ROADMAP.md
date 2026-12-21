@@ -25,3 +25,4 @@
 - [x] Integration tests over loopback (P2P cap, room fan-out, teardown)
 - [x] README with multi-terminal instructions + LAN/firewall notes
 - [x] Network actor modularization (`src/net/manager/` split by role)
+- [x] Unified room model with optional `max_capacity` (P2P consolidated into capped rooms)

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional `max_capacity` on room creation: unlimited by default, a "private
+  chat (max 2)" preset, or an arbitrary limit via a new capacity prompt
+  (blank/`0`/`none`/`unlimited` = uncapped). Occupancy shown in the status bar
+  (`cur/cap` or `cur/∞`); `P2-` codes mark capacity-2 rooms.
 - Project scaffold with `agents/` documentation (AGENT, DESIGN, ROADMAP, CHANGELOG).
 - Connection-code generation, parsing, normalization, and hashing (`src/net/code.rs`).
 - Versioned wire protocol with length-prefixed JSON framing (`src/net/protocol.rs`).
@@ -40,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Unified room model:** the separate P2P mode was consolidated into rooms
+  with `max_capacity`. `ChannelMode` removed from the wire protocol
+  (`PROTOCOL_VERSION` bumped to 2); `HandshakeReq` drops `mode`,
+  `HandshakeAck` and discovery `Announcement`s carry `max_capacity` instead.
+  `AppState::RoomChat`/`P2pChat` merged into `AppState::Chat`.
 - Network actor split into `src/net/manager/` submodules by role —
   `mod.rs` (public API, actor core, sweep), `host.rs` (channel hosting,
   handshake, members, teardown), `client.rs` (joins, chat, leave),
