@@ -72,18 +72,17 @@ pub fn self_bubble_width(viewport_cols: usize) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinePlan {
     pub kind: LineKind,
-    /// Right-align every wrapped row to the viewport's right edge.
+    /// Right-align the whole card to the viewport's right edge.
     pub align_right: bool,
-    /// Cap the body wrap width (self bubbles); `None` = full width.
+    /// Cap the total card width in columns (self bubbles); `None` = full
+    /// message-area width.
     pub max_wrap: Option<usize>,
-    /// Render the sender label — only on the head of a same-sender run.
-    pub show_sender: bool,
-    /// Sender-label color for peer messages.
+    /// `[name]` header color — cyan for self, muted palette for peers.
     pub sender_color: Option<Color>,
     /// Center the line (system notices).
     pub centered: bool,
-    /// Thin `▎` gutter + cyan timestamp marking self messages.
-    pub self_gutter: bool,
+    /// True for messages sent by ourselves.
+    pub is_self: bool,
 }
 
 impl LinePlan {
@@ -92,10 +91,9 @@ impl LinePlan {
             kind,
             align_right: false,
             max_wrap: None,
-            show_sender: false,
             sender_color: None,
             centered: false,
-            self_gutter: false,
+            is_self: false,
         }
     }
 }
@@ -117,29 +115,27 @@ pub fn plan(
     let eff = effective(mode, max_capacity);
     let narrow = viewport_cols < MIN_BUBBLE_COLS;
     let mut out = Vec::with_capacity(lines.len());
-    for (i, l) in lines.iter().enumerate() {
+    for l in lines.iter() {
         match l.kind {
             LineKind::Chat => {
                 let is_self = l.sender_id.is_some() && l.sender_id == self_id;
                 // Right bubbles only for self, only in split mode, only when
                 // the viewport is wide enough.
                 let align_right = eff == AlignMode::Split && is_self && !narrow;
-                // Sender label shows on the head of a run: the previous line
-                // must not be a chat from the same sender.
-                let show_sender = !is_self
-                    && !matches!(
-                        lines[..i].last(),
-                        Some(prev) if prev.kind == LineKind::Chat
-                            && prev.sender_id == l.sender_id
-                    );
+                let sender_color = Some(if is_self {
+                    theme::SELF
+                } else {
+                    l.sender_id
+                        .map(theme::sender_color)
+                        .unwrap_or(Color::DarkGray)
+                });
                 out.push(LinePlan {
                     kind: l.kind,
                     align_right,
                     max_wrap: align_right.then(|| self_bubble_width(viewport_cols)),
-                    show_sender,
-                    sender_color: l.sender_id.map(theme::sender_color),
+                    sender_color,
                     centered: false,
-                    self_gutter: is_self,
+                    is_self,
                 });
             }
             LineKind::System => {
@@ -206,12 +202,11 @@ mod tests {
             chat(me, me, "yo"),
         ];
         let plans = plan(&lines, Some(me), Some(2), AlignMode::Auto, 120);
-        assert!(plans[0].align_right && plans[0].self_gutter);
-        assert!(!plans[0].show_sender); // self never shows a label
-        assert!(!plans[1].align_right && plans[1].show_sender);
+        assert!(plans[0].align_right && plans[0].is_self);
+        assert!(!plans[1].align_right && !plans[1].is_self);
         assert!(plans[1].sender_color.is_some());
         assert!(plans[2].align_right);
-        // Self bubble capped at ~65% of 120 cols.
+        // Self card capped at ~65% of 120 cols.
         assert_eq!(plans[0].max_wrap, Some(78));
     }
 
@@ -223,17 +218,14 @@ mod tests {
         let lines = vec![
             chat(me, me, "hi all"),
             chat(a, me, "a1"),
-            chat(a, me, "a2"), // same sender run → label suppressed
+            chat(a, me, "a2"),
             chat(b, me, "b1"),
-            chat(a, me, "a3"), // new run after b → label shown again
+            chat(a, me, "a3"),
         ];
         let plans = plan(&lines, Some(me), None, AlignMode::Auto, 120);
         assert!(plans.iter().all(|p| !p.align_right));
-        // Sender labels only on run heads.
-        assert!(plans[1].show_sender);
-        assert!(!plans[2].show_sender);
-        assert!(plans[3].show_sender);
-        assert!(plans[4].show_sender);
+        assert!(plans[0].is_self);
+        assert!(plans[1..].iter().all(|p| !p.is_self));
         // Sender colors are deterministic per sender id (a1 and a3 share `a`).
         assert!(plans[1].sender_color.is_some());
         assert_eq!(plans[1].sender_color, plans[4].sender_color);
@@ -256,7 +248,7 @@ mod tests {
         let plans = plan(&lines, Some(me), Some(2), AlignMode::Auto, 40);
         assert!(!plans[0].align_right);
         assert!(plans[0].max_wrap.is_none());
-        assert!(plans[0].self_gutter); // gutter marker remains
+        assert!(plans[0].is_self); // self marker remains
     }
 
     #[test]

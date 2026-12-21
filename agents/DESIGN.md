@@ -112,9 +112,10 @@ compact blocks, no heavy chrome.
 
 ### Message Layout (`src/ui/layout.rs`, `src/ui/theme.rs`)
 
-Self vs. peer messages are differentiated by restrained markers — a thin `▎`
-gutter, cyan timestamp, and (for peers) a muted deterministic sender-label
-color — never heavy row fills. Placement is capacity-aware:
+Self vs. peer messages are rendered as guttered cards — `▎ [name]` header,
+word-wrapped body, `▎ HH:MM` footer — with the sender name colored (cyan for
+self, muted deterministic palette for peers) and never heavy row fills.
+Placement is capacity-aware:
 
 - **`max_capacity == 2` (private room):** self messages right-align to a
   bubble capped at ~65% of the viewport width; peer messages stay left.

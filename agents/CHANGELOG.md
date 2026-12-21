@@ -27,12 +27,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.clchat`), so multiple instances on one machine find each other even when
   UDP broadcast/multicast is filtered.
 - Chat input cursor movement (arrow keys, Home/End, insert mid-string).
-- Capacity-aware message layout: self/peer color markers (`▎` gutter, cyan
-  timestamp, muted per-sender label colors), right-aligned self bubbles in
-  2-person rooms (~65% width cap, disabled only on very narrow terminals), grouped
-  same-sender runs, centered system notices, and a `/align` (`/layout`)
-  toggle cycling split (default) → stream → auto. `src/ui.rs` split into
-  `src/ui/{mod,layout,theme}.rs` with pure, unit-tested layout planning.
+- Chat messages render as guttered cards (`▎ [name]` / body / `▎ HH:MM`)
+  for both sent and received messages; sender names are colored (cyan self,
+  muted per-sender palette for peers).
+- Capacity-aware message layout: right-aligned self cards in split mode
+  (~65% width cap, disabled only on very narrow terminals), unified
+  left-aligned stream in stream mode, centered system notices, and a
+  `/align` (`/layout`) toggle cycling split (default) → stream → auto.
+  `src/ui.rs` split into `src/ui/{mod,layout,theme}.rs` with pure,
+  unit-tested layout planning.
 
 ### Fixed
 

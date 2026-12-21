@@ -330,7 +330,6 @@ fn draw_messages(frame: &mut Frame, area: Rect, app: &App) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HAlign {
     Left,
-    Right,
     Center,
 }
 
@@ -339,34 +338,7 @@ enum HAlign {
 /// left after the prefix, then positioned left/right/center.
 fn render_chat_line(l: &ChatLine, p: &LinePlan, width: usize) -> Vec<Line<'static>> {
     match l.kind {
-        LineKind::Chat => {
-            let mut prefix: Vec<Span<'static>> = Vec::new();
-            if p.self_gutter {
-                prefix.push(Span::styled("▎ ", Style::default().fg(theme::SELF)));
-            }
-            let ts_color = if p.self_gutter {
-                theme::SELF
-            } else {
-                theme::TIMESTAMP_PEER
-            };
-            prefix.push(Span::styled(
-                format!("{} ", fmt_ts(l.ts)),
-                Style::default().fg(ts_color),
-            ));
-            if p.show_sender {
-                let name = l.sender.clone().unwrap_or_default();
-                prefix.push(Span::styled(
-                    format!("{name}: "),
-                    Style::default().fg(p.sender_color.unwrap_or(Color::DarkGray)),
-                ));
-            }
-            let align = if p.align_right {
-                HAlign::Right
-            } else {
-                HAlign::Left
-            };
-            render_rows(prefix, Style::default(), &l.text, p.max_wrap, width, align)
-        }
+        LineKind::Chat => render_chat_card(l, p, width),
         LineKind::System => render_rows(
             vec![Span::styled(
                 "* ",
@@ -401,6 +373,58 @@ fn render_chat_line(l: &ChatLine, p: &LinePlan, width: usize) -> Vec<Line<'stati
     }
 }
 
+/// Render a chat message as a guttered card:
+///
+/// ```text
+/// ▎ [name]
+/// ▎ message body (word-wrapped)
+/// ▎ HH:MM
+/// ```
+///
+/// Every row carries the `▎` gutter so it forms a clean vertical line. For
+/// right-aligned (self) cards the pad is computed once from the widest row
+/// and applied uniformly, keeping the gutter aligned.
+fn render_chat_card(l: &ChatLine, p: &LinePlan, width: usize) -> Vec<Line<'static>> {
+    let card_cap = p.max_wrap.unwrap_or(width).min(width).max(3);
+    let body_wrap = card_cap.saturating_sub(2).max(1);
+    let gutter_color = if p.is_self {
+        theme::SELF
+    } else {
+        theme::SYSTEM
+    };
+    let gutter = || Span::styled("▎ ", Style::default().fg(gutter_color));
+    let name = l.sender.clone().unwrap_or_default();
+    let name_color = p.sender_color.unwrap_or(Color::DarkGray);
+
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    rows.push(vec![
+        gutter(),
+        Span::styled(format!("[{name}]"), Style::default().fg(name_color)),
+    ]);
+    for part in wrap_text(&l.text, body_wrap) {
+        rows.push(vec![gutter(), Span::raw(part)]);
+    }
+    rows.push(vec![
+        gutter(),
+        Span::styled(fmt_ts(l.ts), Style::default().fg(theme::TIMESTAMP_PEER)),
+    ]);
+
+    let block_w = rows.iter().map(|r| spans_width(r)).max().unwrap_or(0);
+    let pad = if p.align_right {
+        width.saturating_sub(block_w)
+    } else {
+        0
+    };
+    rows.into_iter()
+        .map(|mut spans| {
+            if pad > 0 {
+                spans.insert(0, Span::raw(" ".repeat(pad)));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
 /// Wrap `text` against the width remaining after `prefix`, then place every
 /// row per `align`. Continuation rows are indented to the prefix width so
 /// wrapped blocks stay visually coherent; right-aligned rows pad to the
@@ -426,7 +450,6 @@ fn render_rows(
             let row_w = prefix_w + UnicodeWidthStr::width(part.as_str());
             let pad = match align {
                 HAlign::Left => 0,
-                HAlign::Right => width.saturating_sub(row_w),
                 HAlign::Center => width.saturating_sub(row_w) / 2,
             };
             let mut spans: Vec<Span<'static>> = Vec::new();
@@ -563,20 +586,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_rows_right_aligns_to_edge() {
-        // "> hi" = 4 cols in a 20-col viewport → 16 leading spaces.
-        let rows = render_rows(
-            vec![Span::raw("> ")],
-            Style::default(),
-            "hi",
-            None,
-            20,
-            HAlign::Right,
-        );
-        assert_eq!(rows[0].spans[0].content.as_ref(), " ".repeat(16));
-    }
-
-    #[test]
     fn render_rows_wraps_within_prefix_width() {
         // "> " prefix (2 cols), width 10 → body wraps at 10-2-1 = 7.
         let rows = render_rows(
@@ -612,5 +621,59 @@ mod tests {
             HAlign::Center,
         );
         assert_eq!(rows[0].spans[0].content.as_ref(), " ".repeat(8));
+    }
+
+    fn chat_line(text: &str) -> ChatLine {
+        ChatLine {
+            kind: LineKind::Chat,
+            ts: 3600,
+            text: text.into(),
+            sender: Some("bob".into()),
+            sender_id: Some(uuid::Uuid::new_v4()),
+        }
+    }
+
+    fn chat_plan(align_right: bool) -> LinePlan {
+        LinePlan {
+            kind: LineKind::Chat,
+            align_right,
+            max_wrap: None,
+            sender_color: Some(Color::Indexed(6)),
+            centered: false,
+            is_self: align_right,
+        }
+    }
+
+    #[test]
+    fn chat_card_has_header_body_footer() {
+        let rows = render_chat_card(&chat_line("hello"), &chat_plan(false), 40);
+        assert_eq!(rows.len(), 3);
+        // Header: "▎ [bob]"
+        assert_eq!(rows[0].spans[0].content.as_ref(), "▎ ");
+        assert_eq!(rows[0].spans[1].content.as_ref(), "[bob]");
+        // Body
+        assert_eq!(rows[1].spans[1].content.as_ref(), "hello");
+        // Footer: timestamp, no leading pad on left-aligned cards
+        assert_eq!(rows[2].spans[0].content.as_ref(), "▎ ");
+    }
+
+    #[test]
+    fn chat_card_wraps_body() {
+        let rows = render_chat_card(&chat_line("aaa bbb ccc ddd"), &chat_plan(false), 14);
+        // card_cap = 14 → body wraps at 12: "aaa bbb" / "ccc ddd"? width 12 →
+        // "aaa bbb" (7) + " ccc" would be 11, + " ddd" = 15 > 12 → 2 body rows.
+        assert!(rows.len() >= 4); // header + ≥2 body + footer
+    }
+
+    #[test]
+    fn chat_card_right_align_pads_uniformly() {
+        // Widest row is "▎ [bob]" = 7 cols; width 40 → pad 33 on every row.
+        let rows = render_chat_card(&chat_line("hi"), &chat_plan(true), 40);
+        assert_eq!(rows.len(), 3);
+        for r in &rows {
+            assert_eq!(r.spans[0].content.as_ref(), " ".repeat(33));
+            // gutter lands on the same column for every row
+            assert_eq!(r.spans[1].content.as_ref(), "▎ ");
+        }
     }
 }
