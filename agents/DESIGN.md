@@ -126,7 +126,8 @@ color — never heavy row fills. Placement is capacity-aware:
   full-width left-aligned text.
 - System/join/leave notices render muted and centered.
 
-`/align` (alias `/layout`) cycles the user override: `auto` (default,
-capacity-aware) → `split` → `stream`. Message bodies are word-wrapped against
+`/align` (alias `/layout`) cycles the layout: `split` (default — self right,
+peers left in every room) → `stream` → `auto` (capacity-aware: split only in
+2-person rooms). Message bodies are word-wrapped against
 the width remaining after the prefix *before* right-aligned offsets are
 computed, so wrapped blocks never clip or overflow.

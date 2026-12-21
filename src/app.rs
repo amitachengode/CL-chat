@@ -821,8 +821,8 @@ mod tests {
     fn align_command_cycles_layout() {
         let mut a = app();
         a.state = AppState::Chat;
-        assert_eq!(a.layout, AlignMode::Auto);
-        for expected in [AlignMode::Split, AlignMode::Stream, AlignMode::Auto] {
+        assert_eq!(a.layout, AlignMode::Split);
+        for expected in [AlignMode::Stream, AlignMode::Auto, AlignMode::Split] {
             type_str(&mut a, "/align");
             a.handle_key(key(KeyCode::Enter));
             assert_eq!(a.layout, expected);

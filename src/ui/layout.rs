@@ -12,11 +12,10 @@ use crate::ui::theme;
 /// User-selectable message layout, cycled by `/align`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AlignMode {
-    /// Capacity-aware default: split (right/left) in 2-person rooms,
-    /// unified stream everywhere else.
-    #[default]
+    /// Capacity-aware: split (right/left) in 2-person rooms, stream elsewhere.
     Auto,
-    /// Self messages right-aligned, peer messages left-aligned.
+    /// Self messages right-aligned, peer messages left-aligned — the default.
+    #[default]
     Split,
     /// Unified left-aligned stream with per-sender color tags.
     Stream,
