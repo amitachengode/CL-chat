@@ -1,4 +1,9 @@
 //! Ratatui rendering. Pure presentation — all state lives in [`App`].
+//! Message placement is planned by [`layout`] (pure, unit-tested) and colored
+//! by [`theme`].
+
+pub mod layout;
+pub mod theme;
 
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -8,6 +13,7 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{sanitize, App, AppState, ChatLine, LineKind};
+use crate::ui::layout::LinePlan;
 
 /// Draw the whole frame for the current app state.
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -299,17 +305,150 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_messages(frame: &mut Frame, area: Rect, app: &App) {
     let height = area.height as usize;
     let width = area.width.max(1) as usize;
+    let plans = layout::plan(
+        &app.chat.lines,
+        app.chat.self_id,
+        app.chat.max_capacity,
+        app.layout,
+        width,
+    );
     let rows: Vec<Line> = app
         .chat
         .lines
         .iter()
-        .flat_map(|l| render_chat_line(l, width))
+        .zip(plans.iter())
+        .flat_map(|(l, p)| render_chat_line(l, p, width))
         .collect();
     let total = rows.len();
     let bottom_y = total.saturating_sub(height);
     // scroll_up counts display rows hidden below the viewport.
     let y = bottom_y.saturating_sub(app.chat.scroll_up as usize);
     frame.render_widget(Paragraph::new(Text::from(rows)).scroll((0, y as u16)), area);
+}
+
+/// Horizontal placement decided by [`LinePlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HAlign {
+    Left,
+    Right,
+    Center,
+}
+
+/// Render one chat line into display rows according to its [`LinePlan`]:
+/// prefix (gutter/timestamp/sender label), body wrapped against the width
+/// left after the prefix, then positioned left/right/center.
+fn render_chat_line(l: &ChatLine, p: &LinePlan, width: usize) -> Vec<Line<'static>> {
+    match l.kind {
+        LineKind::Chat => {
+            let mut prefix: Vec<Span<'static>> = Vec::new();
+            if p.self_gutter {
+                prefix.push(Span::styled("▎ ", Style::default().fg(theme::SELF)));
+            }
+            let ts_color = if p.self_gutter {
+                theme::SELF
+            } else {
+                theme::TIMESTAMP_PEER
+            };
+            prefix.push(Span::styled(
+                format!("{} ", fmt_ts(l.ts)),
+                Style::default().fg(ts_color),
+            ));
+            if p.show_sender {
+                let name = l.sender.clone().unwrap_or_default();
+                prefix.push(Span::styled(
+                    format!("{name}: "),
+                    Style::default().fg(p.sender_color.unwrap_or(Color::DarkGray)),
+                ));
+            }
+            let align = if p.align_right {
+                HAlign::Right
+            } else {
+                HAlign::Left
+            };
+            render_rows(prefix, Style::default(), &l.text, p.max_wrap, width, align)
+        }
+        LineKind::System => render_rows(
+            vec![Span::styled(
+                "* ",
+                Style::default()
+                    .fg(theme::SYSTEM)
+                    .add_modifier(Modifier::ITALIC),
+            )],
+            Style::default()
+                .fg(theme::SYSTEM)
+                .add_modifier(Modifier::ITALIC),
+            &l.text,
+            None,
+            width,
+            HAlign::Center,
+        ),
+        LineKind::Local => render_rows(
+            vec![Span::styled("> ", Style::default().fg(theme::LOCAL))],
+            Style::default().fg(theme::LOCAL),
+            &l.text,
+            None,
+            width,
+            HAlign::Left,
+        ),
+        LineKind::Error => render_rows(
+            vec![Span::styled("! ", Style::default().fg(theme::ERROR))],
+            Style::default().fg(theme::ERROR),
+            &l.text,
+            None,
+            width,
+            HAlign::Left,
+        ),
+    }
+}
+
+/// Wrap `text` against the width remaining after `prefix`, then place every
+/// row per `align`. Continuation rows are indented to the prefix width so
+/// wrapped blocks stay visually coherent; right-aligned rows pad to the
+/// viewport's right edge.
+fn render_rows(
+    prefix: Vec<Span<'static>>,
+    text_style: Style,
+    text: &str,
+    max_wrap: Option<usize>,
+    width: usize,
+    align: HAlign,
+) -> Vec<Line<'static>> {
+    let prefix_w = spans_width(&prefix);
+    let wrap_w = max_wrap
+        .unwrap_or(width)
+        .min(width.saturating_sub(prefix_w + 1))
+        .max(1);
+    let indent: Vec<Span<'static>> = vec![Span::raw(" ".repeat(prefix_w))];
+    wrap_text(text, wrap_w)
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let row_w = prefix_w + UnicodeWidthStr::width(part.as_str());
+            let pad = match align {
+                HAlign::Left => 0,
+                HAlign::Right => width.saturating_sub(row_w),
+                HAlign::Center => width.saturating_sub(row_w) / 2,
+            };
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+            spans.extend(if i == 0 {
+                prefix.clone()
+            } else {
+                indent.clone()
+            });
+            spans.push(Span::styled(part, text_style));
+            Line::from(spans)
+        })
+        .collect()
+}
+
+fn spans_width(spans: &[Span<'static>]) -> usize {
+    spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum()
 }
 
 /// Word-wrap `text` to `width` display columns; hard-splits overlong words.
@@ -375,38 +514,6 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// Render one chat line, word-wrapped to `width` display rows.
-fn render_chat_line(l: &ChatLine, width: usize) -> Vec<Line<'static>> {
-    let style = match l.kind {
-        LineKind::Chat => Style::default(),
-        LineKind::System => Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::ITALIC),
-        LineKind::Local => Style::default().fg(Color::Cyan),
-        LineKind::Error => Style::default().fg(Color::Red),
-    };
-    let prefix = match l.kind {
-        LineKind::Chat => format!("{} ", fmt_ts(l.ts)),
-        LineKind::System => "* ".to_string(),
-        LineKind::Local => "> ".to_string(),
-        LineKind::Error => "! ".to_string(),
-    };
-    let body_width = width.saturating_sub(UnicodeWidthStr::width(prefix.as_str()));
-    let wrapped = wrap_text(&l.text, body_width.max(1));
-    let mut rows = Vec::with_capacity(wrapped.len());
-    for (i, part) in wrapped.iter().enumerate() {
-        if i == 0 {
-            rows.push(Line::from(vec![
-                Span::styled(prefix.clone(), Style::default().fg(Color::DarkGray)),
-                Span::styled(part.clone(), style),
-            ]));
-        } else {
-            rows.push(Line::from(Span::styled(part.clone(), style)));
-        }
-    }
-    rows
-}
-
 fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
     let hint = if app.chat.connected {
         "/help for commands"
@@ -449,4 +556,61 @@ fn fmt_ts(ts: u64) -> String {
     chrono::DateTime::from_timestamp(ts as i64, 0)
         .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_rows_right_aligns_to_edge() {
+        // "> hi" = 4 cols in a 20-col viewport → 16 leading spaces.
+        let rows = render_rows(
+            vec![Span::raw("> ")],
+            Style::default(),
+            "hi",
+            None,
+            20,
+            HAlign::Right,
+        );
+        assert_eq!(rows[0].spans[0].content.as_ref(), " ".repeat(16));
+    }
+
+    #[test]
+    fn render_rows_wraps_within_prefix_width() {
+        // "> " prefix (2 cols), width 10 → body wraps at 10-2-1 = 7.
+        let rows = render_rows(
+            vec![Span::raw("> ")],
+            Style::default(),
+            "aaa bbb ccc",
+            None,
+            10,
+            HAlign::Left,
+        );
+        assert_eq!(rows.len(), 2);
+        for r in &rows {
+            let w: usize = r
+                .spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            assert!(w <= 10, "row {w} cols exceeds viewport");
+        }
+        // Continuation row is indented to the prefix width.
+        assert_eq!(rows[1].spans[0].content.as_ref(), "  ");
+    }
+
+    #[test]
+    fn render_rows_centers_system_lines() {
+        // "* hi" = 4 cols in 20 → pad (20-4)/2 = 8.
+        let rows = render_rows(
+            vec![Span::raw("* ")],
+            Style::default(),
+            "hi",
+            None,
+            20,
+            HAlign::Center,
+        );
+        assert_eq!(rows[0].spans[0].content.as_ref(), " ".repeat(8));
+    }
 }

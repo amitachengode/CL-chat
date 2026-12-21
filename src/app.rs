@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::net::manager::{JoinError, NetCommand, NetEvent};
 use crate::net::protocol::{MemberInfo, RejectReason};
+use crate::ui::layout::AlignMode;
 
 /// Top-level screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +40,13 @@ pub enum LineKind {
 pub struct ChatLine {
     pub kind: LineKind,
     pub ts: u64,
+    /// Message body only for `Chat` lines (sender info lives in the fields
+    /// below); full display text for all other kinds.
     pub text: String,
+    /// Sender nickname for `Chat` lines.
+    pub sender: Option<String>,
+    /// Sender member id — used for self-detection, coloring, and grouping.
+    pub sender_id: Option<Uuid>,
 }
 
 /// Everything the chat screen needs.
@@ -137,6 +144,8 @@ pub enum SlashCommand {
     Nick(Option<String>),
     Leave,
     Clear,
+    /// Cycle the message layout: auto → split → stream.
+    Align,
     Help,
     Quit,
     Unknown(String),
@@ -161,6 +170,7 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
         }),
         "/leave" => SlashCommand::Leave,
         "/clear" => SlashCommand::Clear,
+        "/align" | "/layout" => SlashCommand::Align,
         "/help" => SlashCommand::Help,
         "/quit" | "/exit" => SlashCommand::Quit,
         other => SlashCommand::Unknown(other.to_string()),
@@ -210,6 +220,8 @@ pub struct App {
     /// True while the "Create Room with Limit…" capacity field is active.
     pub entering_capacity: bool,
     pub capacity_input: String,
+    /// Message layout preference (`/align`); persists across channels.
+    pub layout: AlignMode,
     pub chat: ChatState,
     pub quitting: bool,
     net: mpsc::Sender<NetCommand>,
@@ -227,6 +239,7 @@ impl App {
             code_input: String::new(),
             entering_capacity: false,
             capacity_input: String::new(),
+            layout: AlignMode::default(),
             chat: ChatState::default(),
             quitting: false,
             net,
@@ -486,6 +499,13 @@ impl App {
                 self.chat.scroll_up = 0;
                 self.chat.unread = 0;
             }
+            SlashCommand::Align => {
+                self.layout = self.layout.next();
+                self.push_line(
+                    LineKind::Local,
+                    format!("layout: {}", self.layout.describe()),
+                );
+            }
             SlashCommand::Help => {
                 for h in [
                     "/code — show channel code",
@@ -493,6 +513,7 @@ impl App {
                     "/nick <name> — change nickname",
                     "/leave — leave channel",
                     "/clear — clear history",
+                    "/align — cycle layout (auto/split/stream)",
                     "/help — this help",
                     "/quit — exit clchat",
                 ] {
@@ -586,9 +607,12 @@ impl App {
                 self.enter_select(format!("join failed: {}", join_error_text(&e)));
             }
             NetEvent::Chat {
-                nickname, text, ts, ..
+                member_id,
+                nickname,
+                text,
+                ts,
             } => {
-                self.push_line_ts(LineKind::Chat, ts, format!("{nickname}: {text}"));
+                self.push_chat_line(ts, member_id, nickname, text);
                 if self.chat.scroll_up > 0 {
                     self.chat.unread += 1;
                 }
@@ -635,7 +659,26 @@ impl App {
             kind,
             ts,
             text: sanitize(&text),
+            sender: None,
+            sender_id: None,
         });
+        self.trim_lines();
+    }
+
+    /// Store a peer/self chat message with structured sender info so the UI
+    /// can align, color, and group it.
+    fn push_chat_line(&mut self, ts: u64, sender_id: Uuid, sender: String, text: String) {
+        self.chat.lines.push(ChatLine {
+            kind: LineKind::Chat,
+            ts,
+            text: sanitize(&text),
+            sender: Some(sanitize(&sender)),
+            sender_id: Some(sender_id),
+        });
+        self.trim_lines();
+    }
+
+    fn trim_lines(&mut self) {
         if self.chat.lines.len() > MAX_LINES {
             let excess = self.chat.lines.len() - MAX_LINES;
             self.chat.lines.drain(..excess);
@@ -702,6 +745,8 @@ mod tests {
         );
         assert_eq!(parse_slash("/nick"), Some(SlashCommand::Nick(None)));
         assert_eq!(parse_slash("/quit"), Some(SlashCommand::Quit));
+        assert_eq!(parse_slash("/align"), Some(SlashCommand::Align));
+        assert_eq!(parse_slash("/layout"), Some(SlashCommand::Align));
         assert_eq!(
             parse_slash("/bogus"),
             Some(SlashCommand::Unknown("/bogus".into()))
@@ -770,6 +815,36 @@ mod tests {
         a.handle_key(key(KeyCode::End));
         assert_eq!(a.chat.scroll_up, 0);
         assert_eq!(a.chat.unread, 0);
+    }
+
+    #[test]
+    fn align_command_cycles_layout() {
+        let mut a = app();
+        a.state = AppState::Chat;
+        assert_eq!(a.layout, AlignMode::Auto);
+        for expected in [AlignMode::Split, AlignMode::Stream, AlignMode::Auto] {
+            type_str(&mut a, "/align");
+            a.handle_key(key(KeyCode::Enter));
+            assert_eq!(a.layout, expected);
+        }
+    }
+
+    #[test]
+    fn chat_line_stores_sender_info() {
+        let mut a = app();
+        a.state = AppState::Chat;
+        let id = Uuid::new_v4();
+        a.handle_net_event(NetEvent::Chat {
+            member_id: id,
+            nickname: "bob".into(),
+            text: "hi".into(),
+            ts: 1,
+        });
+        let line = a.chat.lines.last().unwrap();
+        assert_eq!(line.kind, LineKind::Chat);
+        assert_eq!(line.sender_id, Some(id));
+        assert_eq!(line.sender.as_deref(), Some("bob"));
+        assert_eq!(line.text, "hi"); // body only — no "bob:" prefix baked in
     }
 
     #[test]
