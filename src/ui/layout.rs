@@ -100,14 +100,16 @@ impl LinePlan {
 
 /// Compute the placement plan for every stored chat line.
 ///
-/// - `self_id`: our member id (self messages get the gutter/right alignment).
 /// - `max_capacity`: the room's participant limit (`Some(2)` enables split in
 ///   `Auto` mode).
 /// - `mode`: the user's `/align` selection.
 /// - `viewport_cols`: current message-area width in columns.
+///
+/// Self detection uses [`ChatLine::is_self`], captured when the message
+/// arrived — rejoining assigns a fresh member id, which must not restyle
+/// our older messages.
 pub fn plan(
     lines: &[ChatLine],
-    self_id: Option<uuid::Uuid>,
     max_capacity: Option<u16>,
     mode: AlignMode,
     viewport_cols: usize,
@@ -118,7 +120,7 @@ pub fn plan(
     for l in lines.iter() {
         match l.kind {
             LineKind::Chat => {
-                let is_self = l.sender_id.is_some() && l.sender_id == self_id;
+                let is_self = l.is_self;
                 // Right bubbles only for self, only in split mode, only when
                 // the viewport is wide enough.
                 let align_right = eff == AlignMode::Split && is_self && !narrow;
@@ -155,13 +157,14 @@ mod tests {
     use crate::app::LineKind;
     use uuid::Uuid;
 
-    fn chat(sender: Uuid, _self_id: Uuid, text: &str) -> ChatLine {
+    fn chat(is_self: bool, sender: Uuid, text: &str) -> ChatLine {
         ChatLine {
             kind: LineKind::Chat,
             ts: 1,
             text: text.into(),
             sender: Some("n".into()),
             sender_id: Some(sender),
+            is_self,
         }
     }
 
@@ -172,6 +175,7 @@ mod tests {
             text: text.into(),
             sender: None,
             sender_id: None,
+            is_self: false,
         }
     }
 
@@ -197,11 +201,11 @@ mod tests {
         let me = Uuid::new_v4();
         let peer = Uuid::new_v4();
         let lines = vec![
-            chat(me, me, "hi"),
-            chat(peer, me, "hello"),
-            chat(me, me, "yo"),
+            chat(true, me, "hi"),
+            chat(false, peer, "hello"),
+            chat(true, me, "yo"),
         ];
-        let plans = plan(&lines, Some(me), Some(2), AlignMode::Auto, 120);
+        let plans = plan(&lines, Some(2), AlignMode::Auto, 120);
         assert!(plans[0].align_right && plans[0].is_self);
         assert!(!plans[1].align_right && !plans[1].is_self);
         assert!(plans[1].sender_color.is_some());
@@ -216,13 +220,13 @@ mod tests {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
         let lines = vec![
-            chat(me, me, "hi all"),
-            chat(a, me, "a1"),
-            chat(a, me, "a2"),
-            chat(b, me, "b1"),
-            chat(a, me, "a3"),
+            chat(true, me, "hi all"),
+            chat(false, a, "a1"),
+            chat(false, a, "a2"),
+            chat(false, b, "b1"),
+            chat(false, a, "a3"),
         ];
-        let plans = plan(&lines, Some(me), None, AlignMode::Auto, 120);
+        let plans = plan(&lines, None, AlignMode::Auto, 120);
         assert!(plans.iter().all(|p| !p.align_right));
         assert!(plans[0].is_self);
         assert!(plans[1..].iter().all(|p| !p.is_self));
@@ -235,8 +239,8 @@ mod tests {
     fn typical_terminal_width_splits() {
         // 80-col terminal minus the 24-col sidebar = 56-col message area.
         let me = Uuid::new_v4();
-        let lines = vec![chat(me, me, "hi")];
-        let plans = plan(&lines, Some(me), Some(2), AlignMode::Auto, 56);
+        let lines = vec![chat(true, me, "hi")];
+        let plans = plan(&lines, Some(2), AlignMode::Auto, 56);
         assert!(plans[0].align_right);
         assert!(plans[0].max_wrap.is_some());
     }
@@ -244,8 +248,8 @@ mod tests {
     #[test]
     fn narrow_terminal_disables_bubbles() {
         let me = Uuid::new_v4();
-        let lines = vec![chat(me, me, "hi")];
-        let plans = plan(&lines, Some(me), Some(2), AlignMode::Auto, 40);
+        let lines = vec![chat(true, me, "hi")];
+        let plans = plan(&lines, Some(2), AlignMode::Auto, 40);
         assert!(!plans[0].align_right);
         assert!(plans[0].max_wrap.is_none());
         assert!(plans[0].is_self); // self marker remains
@@ -253,7 +257,7 @@ mod tests {
 
     #[test]
     fn system_lines_centered() {
-        let plans = plan(&[sys("bob joined")], None, None, AlignMode::Auto, 120);
+        let plans = plan(&[sys("bob joined")], None, AlignMode::Auto, 120);
         assert!(plans[0].centered);
         assert!(!plans[0].align_right);
     }
@@ -261,8 +265,8 @@ mod tests {
     #[test]
     fn explicit_stream_in_private_room() {
         let me = Uuid::new_v4();
-        let lines = vec![chat(me, me, "hi")];
-        let plans = plan(&lines, Some(me), Some(2), AlignMode::Stream, 120);
+        let lines = vec![chat(true, me, "hi")];
+        let plans = plan(&lines, Some(2), AlignMode::Stream, 120);
         assert!(!plans[0].align_right);
     }
 }

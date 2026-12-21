@@ -7,7 +7,7 @@
 use std::io;
 use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -56,6 +56,8 @@ fn init_logging() {
 
 enum UiMsg {
     Key(KeyEvent),
+    /// Mouse-wheel scroll: positive = up (older), negative = down.
+    Scroll(i32),
     Quit,
     Resize,
 }
@@ -100,6 +102,18 @@ async fn main() -> io::Result<()> {
                     break;
                 }
             }
+            Ok(Event::Mouse(m)) => {
+                let delta = match m.kind {
+                    MouseEventKind::ScrollUp => Some(1),
+                    MouseEventKind::ScrollDown => Some(-1),
+                    _ => None,
+                };
+                if let Some(d) = delta {
+                    if ui_tx.blocking_send(UiMsg::Scroll(d)).is_err() {
+                        break;
+                    }
+                }
+            }
             Ok(Event::Resize(_, _)) => {
                 if ui_tx.blocking_send(UiMsg::Resize).is_err() {
                     break;
@@ -121,6 +135,7 @@ async fn main() -> io::Result<()> {
         tokio::select! {
             msg = ui_rx.recv() => match msg {
                 Some(UiMsg::Key(k)) => app.handle_key(k),
+                Some(UiMsg::Scroll(d)) => app.handle_scroll(d),
                 Some(UiMsg::Quit) => app.quit(),
                 Some(UiMsg::Resize) => {}
                 None => break,
@@ -131,7 +146,7 @@ async fn main() -> io::Result<()> {
             },
             _ = tick.tick() => {}
         }
-        terminal.draw(|f| clchat::ui::draw(f, &app))?;
+        terminal.draw(|f| clchat::ui::draw(f, &mut app))?;
         if app.quitting {
             break;
         }

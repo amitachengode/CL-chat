@@ -19,6 +19,8 @@ pub const ERROR: Color = Color::Red;
 pub const SYSTEM: Color = Color::DarkGray;
 /// Peer timestamps stay neutral; the sender label carries the color.
 pub const TIMESTAMP_PEER: Color = Color::DarkGray;
+/// Self card background — a dark cyan tint paired with [`SELF`].
+pub const SELF_BG: Color = Color::Rgb(9, 30, 38);
 
 /// Muted base-color palette: cyan, yellow, green, magenta, blue.
 const SENDER_PALETTE: &[Color] = &[
@@ -29,7 +31,22 @@ const SENDER_PALETTE: &[Color] = &[
     Color::Indexed(4),
 ];
 
+/// Dark background tints paired index-for-index with [`SENDER_PALETTE`] —
+/// each sender's card gets a subtle background derived from their color.
+const SENDER_BGS: &[Color] = &[
+    Color::Rgb(10, 32, 40), // cyan
+    Color::Rgb(40, 34, 10), // yellow
+    Color::Rgb(10, 36, 20), // green
+    Color::Rgb(38, 14, 42), // magenta
+    Color::Rgb(10, 24, 46), // blue
+];
+
 /// Deterministic muted color for a peer sender id.
 pub fn sender_color(id: Uuid) -> Color {
     SENDER_PALETTE[(id.as_u128() % SENDER_PALETTE.len() as u128) as usize]
+}
+
+/// Deterministic card background tint for a peer sender id.
+pub fn sender_bg(id: Uuid) -> Color {
+    SENDER_BGS[(id.as_u128() % SENDER_BGS.len() as u128) as usize]
 }

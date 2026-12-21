@@ -7,6 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::net::code;
 use crate::net::manager::{JoinError, NetCommand, NetEvent};
 use crate::net::protocol::{MemberInfo, RejectReason};
 use crate::ui::layout::AlignMode;
@@ -45,8 +46,12 @@ pub struct ChatLine {
     pub text: String,
     /// Sender nickname for `Chat` lines.
     pub sender: Option<String>,
-    /// Sender member id — used for self-detection, coloring, and grouping.
+    /// Sender member id — used for coloring and grouping.
     pub sender_id: Option<Uuid>,
+    /// True when this message was sent by ourselves. Stored at arrival time
+    /// so rejoining (which assigns a fresh member id) doesn't restyle our
+    /// old messages as peer messages.
+    pub is_self: bool,
 }
 
 /// Everything the chat screen needs.
@@ -180,10 +185,11 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
 const MAX_INPUT: usize = 1024;
 const MAX_NICK: usize = 32;
 const MAX_LINES: usize = 1000;
-const MENU: [&str; 4] = [
+const MENU: [&str; 5] = [
     "Create Room Chat",
     "Create Private Chat (max 2)",
     "Create Room with Limit…",
+    "Create Room with Custom Code…",
     "Join by Code",
 ];
 
@@ -220,6 +226,14 @@ pub struct App {
     /// True while the "Create Room with Limit…" capacity field is active.
     pub entering_capacity: bool,
     pub capacity_input: String,
+    /// True while the "Create Room with Custom Code…" field is active.
+    pub entering_custom_code: bool,
+    pub custom_code_input: String,
+    /// Validated custom code awaiting the optional capacity prompt.
+    pending_custom_code: Option<String>,
+    /// Message-area width in columns, refreshed every frame — used to keep
+    /// scroll anchored when new lines arrive while scrolled up.
+    pub msg_width: usize,
     /// Message layout preference (`/align`); persists across channels.
     pub layout: AlignMode,
     pub chat: ChatState,
@@ -239,6 +253,10 @@ impl App {
             code_input: String::new(),
             entering_capacity: false,
             capacity_input: String::new(),
+            entering_custom_code: false,
+            custom_code_input: String::new(),
+            pending_custom_code: None,
+            msg_width: 80,
             layout: AlignMode::default(),
             chat: ChatState::default(),
             quitting: false,
@@ -300,10 +318,12 @@ impl App {
                     match parse_capacity(&input) {
                         Ok(cap) => {
                             self.entering_capacity = false;
-                            self.start_create(cap);
+                            let custom = self.pending_custom_code.take();
+                            self.start_create(cap, custom);
                         }
                         Err(InvalidCapacity) => {
                             self.entering_capacity = false;
+                            self.pending_custom_code = None;
                             self.select_status =
                                 "invalid limit — enter a number, 0, or 'unlimited'".into();
                         }
@@ -312,6 +332,44 @@ impl App {
                 KeyCode::Esc => {
                     self.entering_capacity = false;
                     self.capacity_input.clear();
+                    self.pending_custom_code = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.entering_custom_code {
+            match key.code {
+                KeyCode::Char(c) if !ctrl(key) && !c.is_control() => {
+                    if self.custom_code_input.len() < 32 {
+                        self.custom_code_input.push(c);
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.custom_code_input.pop();
+                }
+                KeyCode::Enter => {
+                    let input = self.custom_code_input.trim().to_string();
+                    match code::parse_custom(&input) {
+                        Ok(normalized) => {
+                            self.custom_code_input.clear();
+                            self.entering_custom_code = false;
+                            self.pending_custom_code = Some(normalized.clone());
+                            // Second step: optional participant limit.
+                            self.entering_capacity = true;
+                            self.capacity_input.clear();
+                            self.select_status =
+                                format!("code {normalized} — optional limit (blank = unlimited)");
+                        }
+                        Err(_) => {
+                            self.select_status =
+                                "invalid code — 3–32 letters/digits/hyphens".into();
+                        }
+                    }
+                }
+                KeyCode::Esc => {
+                    self.entering_custom_code = false;
+                    self.custom_code_input.clear();
                 }
                 _ => {}
             }
@@ -356,11 +414,17 @@ impl App {
                 self.menu_index = (self.menu_index + 1) % MENU.len();
             }
             KeyCode::Enter => match self.menu_index {
-                0 => self.start_create(None),
-                1 => self.start_create(Some(2)),
+                0 => self.start_create(None, None),
+                1 => self.start_create(Some(2), None),
                 2 => {
                     self.entering_capacity = true;
                     self.capacity_input.clear();
+                    self.pending_custom_code = None;
+                    self.select_status = String::new();
+                }
+                3 => {
+                    self.entering_custom_code = true;
+                    self.custom_code_input.clear();
                     self.select_status = String::new();
                 }
                 _ => {
@@ -535,15 +599,18 @@ impl App {
         self.quitting = true;
     }
 
-    fn start_create(&mut self, max_capacity: Option<u16>) {
-        self.select_status = match max_capacity {
-            None => "creating room…".into(),
-            Some(2) => "creating private channel (max 2)…".into(),
-            Some(n) => format!("creating room (max {n})…"),
+    fn start_create(&mut self, max_capacity: Option<u16>, custom_code: Option<String>) {
+        self.select_status = match (&custom_code, max_capacity) {
+            (Some(code), None) => format!("creating room {code}…"),
+            (Some(code), Some(n)) => format!("creating room {code} (max {n})…"),
+            (None, None) => "creating room…".into(),
+            (None, Some(2)) => "creating private channel (max 2)…".into(),
+            (None, Some(n)) => format!("creating room (max {n})…"),
         };
         let _ = self.net.try_send(NetCommand::CreateChannel {
             max_capacity,
             nickname: self.username.clone(),
+            custom_code,
         });
     }
 
@@ -554,6 +621,9 @@ impl App {
         self.code_input.clear();
         self.entering_capacity = false;
         self.capacity_input.clear();
+        self.entering_custom_code = false;
+        self.custom_code_input.clear();
+        self.pending_custom_code = None;
         self.chat.connected = false;
         self.chat.members.clear();
         self.chat.self_id = None;
@@ -578,10 +648,14 @@ impl App {
                 member_id,
                 members,
             } => {
-                // Fresh channel: drop previous history and input state.
-                self.chat.lines.clear();
-                self.chat.input.clear();
-                self.chat.cursor = 0;
+                // Rejoining the same room after a dropped connection keeps
+                // the existing history; a genuinely new channel resets it.
+                let rejoin = self.state.is_chat() && self.chat.code == code;
+                if !rejoin {
+                    self.chat.lines.clear();
+                    self.chat.input.clear();
+                    self.chat.cursor = 0;
+                }
                 self.chat.max_capacity = max_capacity;
                 self.chat.code = code.clone();
                 self.chat.members = members;
@@ -595,7 +669,12 @@ impl App {
                 self.push_line(
                     LineKind::System,
                     format!(
-                        "connected to {code} ({n} member{})",
+                        "{} {code} ({n} member{})",
+                        if rejoin {
+                            "reconnected to"
+                        } else {
+                            "connected to"
+                        },
                         if n == 1 { "" } else { "s" }
                     ),
                 );
@@ -605,6 +684,21 @@ impl App {
                     return; // silently replaced by a newer join attempt
                 }
                 self.enter_select(format!("join failed: {}", join_error_text(&e)));
+            }
+            NetEvent::CreateFailed(e) => {
+                self.enter_select(format!("create failed: {e}"));
+            }
+            NetEvent::Reconnecting => {
+                // Connection dropped; the actor is auto-rejoining or
+                // re-hosting the room. Keep the chat view and history.
+                if self.state.is_chat() {
+                    self.chat.status = "reconnecting".into();
+                    self.chat.connected = false;
+                    self.push_line(
+                        LineKind::System,
+                        "connection lost — trying to rejoin the room…".into(),
+                    );
+                }
             }
             NetEvent::Chat {
                 member_id,
@@ -655,27 +749,62 @@ impl App {
     }
 
     fn push_line_ts(&mut self, kind: LineKind, ts: u64, text: String) {
-        self.chat.lines.push(ChatLine {
+        let line = ChatLine {
             kind,
             ts,
             text: sanitize(&text),
             sender: None,
             sender_id: None,
-        });
+            is_self: false,
+        };
+        let h = self.line_height(&line);
+        self.chat.lines.push(line);
+        self.anchor_for_new_rows(h);
         self.trim_lines();
     }
 
     /// Store a peer/self chat message with structured sender info so the UI
     /// can align, color, and group it.
     fn push_chat_line(&mut self, ts: u64, sender_id: Uuid, sender: String, text: String) {
-        self.chat.lines.push(ChatLine {
+        let is_self = Some(sender_id) == self.chat.self_id;
+        let line = ChatLine {
             kind: LineKind::Chat,
             ts,
             text: sanitize(&text),
             sender: Some(sanitize(&sender)),
             sender_id: Some(sender_id),
-        });
+            is_self,
+        };
+        let h = self.line_height(&line);
+        self.chat.lines.push(line);
+        self.anchor_for_new_rows(h);
         self.trim_lines();
+    }
+
+    /// Display-row height a line will occupy at the current viewport width.
+    fn line_height(&self, line: &ChatLine) -> usize {
+        crate::ui::chat_line_height(line, self.chat.max_capacity, self.layout, self.msg_width)
+    }
+
+    /// Keep the viewport anchored when scrolled up: rows appended at the
+    /// bottom would otherwise shift what is visible. `scroll_up` counts
+    /// display rows hidden below the viewport, so it grows by the height of
+    /// each newly added line.
+    fn anchor_for_new_rows(&mut self, rows: usize) {
+        if self.chat.scroll_up > 0 && rows > 0 {
+            self.chat.scroll_up = self
+                .chat
+                .scroll_up
+                .saturating_add(rows.min(u16::MAX as usize) as u16);
+        }
+    }
+
+    /// Mouse-wheel scroll: positive delta scrolls up (older), negative down.
+    pub fn handle_scroll(&mut self, delta: i32) {
+        if self.state.is_chat() {
+            // ~3 display rows per wheel notch.
+            self.scroll_by(delta.signum() * 3);
+        }
     }
 
     fn trim_lines(&mut self) {
@@ -686,7 +815,7 @@ impl App {
         // Auto-follow: if at bottom already, nothing to do — scroll_up stays 0.
     }
 
-    pub fn menu_items(&self) -> [&'static str; 4] {
+    pub fn menu_items(&self) -> [&'static str; 5] {
         MENU
     }
 }
@@ -780,7 +909,7 @@ mod tests {
         assert_eq!(a.menu_index, 1);
         a.handle_key(key(KeyCode::Up));
         a.handle_key(key(KeyCode::Up));
-        assert_eq!(a.menu_index, 3); // wraps (4 items)
+        assert_eq!(a.menu_index, 4); // wraps (5 items)
     }
 
     #[test]
@@ -788,10 +917,10 @@ mod tests {
         let mut a = app();
         type_str(&mut a, "x");
         a.handle_key(key(KeyCode::Enter));
-        // select "Join by Code" (index 3)
-        a.handle_key(key(KeyCode::Down));
-        a.handle_key(key(KeyCode::Down));
-        a.handle_key(key(KeyCode::Down));
+        // select "Join by Code" (index 4)
+        for _ in 0..4 {
+            a.handle_key(key(KeyCode::Down));
+        }
         a.handle_key(key(KeyCode::Enter));
         assert!(a.entering_code);
         type_str(&mut a, "RM-ABCD-234");
@@ -899,5 +1028,129 @@ mod tests {
         a.handle_key(key(KeyCode::Enter));
         assert!(!a.entering_capacity);
         assert!(a.select_status.contains("invalid"));
+    }
+
+    #[test]
+    fn custom_code_flow_then_capacity() {
+        let mut a = app();
+        type_str(&mut a, "x");
+        a.handle_key(key(KeyCode::Enter));
+        // "Create Room with Custom Code…" is index 3.
+        for _ in 0..3 {
+            a.handle_key(key(KeyCode::Down));
+        }
+        a.handle_key(key(KeyCode::Enter));
+        assert!(a.entering_custom_code);
+        type_str(&mut a, "game-night");
+        a.handle_key(key(KeyCode::Enter));
+        // Valid code → optional capacity prompt.
+        assert!(!a.entering_custom_code);
+        assert!(a.entering_capacity);
+        assert_eq!(a.pending_custom_code.as_deref(), Some("GAME-NIGHT"));
+        // Blank capacity = unlimited.
+        a.handle_key(key(KeyCode::Enter));
+        assert!(!a.entering_capacity);
+        assert!(a.pending_custom_code.is_none());
+        assert!(a.select_status.contains("GAME-NIGHT"));
+    }
+
+    #[test]
+    fn custom_code_rejects_bad_slugs() {
+        let mut a = app();
+        type_str(&mut a, "x");
+        a.handle_key(key(KeyCode::Enter));
+        for _ in 0..3 {
+            a.handle_key(key(KeyCode::Down));
+        }
+        a.handle_key(key(KeyCode::Enter));
+        for bad in ["ab", "RM-FOO", "a--b", "a_b"] {
+            type_str(&mut a, bad);
+            a.handle_key(key(KeyCode::Enter));
+            assert!(a.entering_custom_code, "{bad} should stay in prompt");
+            assert!(a.select_status.contains("invalid"));
+            // Clear the field for the next case.
+            for _ in 0..bad.len() {
+                a.handle_key(key(KeyCode::Backspace));
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_anchor_compensates_for_new_rows() {
+        let mut a = app();
+        a.state = AppState::Chat;
+        a.msg_width = 60;
+        // Fill enough history that a chat card is ~3 rows.
+        for i in 0..30 {
+            a.handle_net_event(NetEvent::Chat {
+                member_id: Uuid::new_v4(),
+                nickname: format!("u{i}"),
+                text: "hello there".into(),
+                ts: i as u64,
+            });
+        }
+        a.chat.scroll_up = 10;
+        let before = a.chat.scroll_up;
+        a.handle_net_event(NetEvent::Chat {
+            member_id: Uuid::new_v4(),
+            nickname: "bob".into(),
+            text: "new message while scrolled".into(),
+            ts: 99,
+        });
+        // scroll_up grew by the new card's rendered height (≥3).
+        assert!(
+            a.chat.scroll_up > before + 2,
+            "{} -> {}",
+            before,
+            a.chat.scroll_up
+        );
+        // At the bottom, scroll_up stays 0 (auto-follow).
+        a.chat.scroll_up = 0;
+        a.handle_net_event(NetEvent::Chat {
+            member_id: Uuid::new_v4(),
+            nickname: "bob".into(),
+            text: "tail".into(),
+            ts: 100,
+        });
+        assert_eq!(a.chat.scroll_up, 0);
+    }
+
+    #[test]
+    fn mouse_scroll_only_in_chat() {
+        let mut a = app();
+        a.handle_scroll(1);
+        assert_eq!(a.chat.scroll_up, 0); // select screen: ignored
+        a.state = AppState::Chat;
+        a.handle_scroll(1);
+        assert_eq!(a.chat.scroll_up, 3);
+        a.handle_scroll(-1);
+        assert_eq!(a.chat.scroll_up, 0);
+    }
+
+    #[test]
+    fn reconnecting_keeps_history_and_chat_state() {
+        let mut a = app();
+        a.state = AppState::Chat;
+        a.chat.code = "RM-AAAA-111".into();
+        a.handle_net_event(NetEvent::Chat {
+            member_id: Uuid::new_v4(),
+            nickname: "bob".into(),
+            text: "before drop".into(),
+            ts: 1,
+        });
+        a.handle_net_event(NetEvent::Reconnecting);
+        assert_eq!(a.state, AppState::Chat);
+        assert_eq!(a.chat.status, "reconnecting");
+        assert_eq!(a.chat.lines.len(), 2); // chat + system notice
+                                           // Rejoin with the same code keeps history.
+        a.handle_net_event(NetEvent::Joined {
+            max_capacity: None,
+            code: "RM-AAAA-111".into(),
+            member_id: Uuid::new_v4(),
+            members: vec![],
+        });
+        assert_eq!(a.state, AppState::Chat);
+        assert!(a.chat.lines.iter().any(|l| l.text.contains("before drop")));
+        assert_eq!(a.chat.status, "connected");
     }
 }

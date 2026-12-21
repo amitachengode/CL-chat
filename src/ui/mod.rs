@@ -16,12 +16,26 @@ use crate::app::{sanitize, App, AppState, ChatLine, LineKind};
 use crate::ui::layout::LinePlan;
 
 /// Draw the whole frame for the current app state.
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.state {
         AppState::PromptUsername => draw_username(frame, app),
         AppState::ChannelSelect => draw_select(frame, app),
         AppState::Chat => draw_chat(frame, app),
     }
+}
+
+/// Number of display rows a chat line will occupy at `width` columns.
+/// The app uses this to keep scroll anchored when lines arrive while the
+/// viewport is scrolled up.
+pub(crate) fn chat_line_height(
+    line: &ChatLine,
+    max_capacity: Option<u16>,
+    mode: layout::AlignMode,
+    width: usize,
+) -> usize {
+    let width = width.max(1);
+    let plans = layout::plan(std::slice::from_ref(line), max_capacity, mode, width);
+    render_chat_line(line, &plans[0], width).len()
 }
 
 fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
@@ -128,6 +142,32 @@ fn draw_select(frame: &mut Frame, app: &App) {
         return;
     }
 
+    if app.entering_custom_code {
+        let lines = vec![
+            Line::from("create a room with your own connection code"),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("> ", Style::default().fg(Color::Cyan)),
+                Span::raw(&app.custom_code_input),
+                Span::styled("█", Style::default().fg(Color::DarkGray)),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                "3–32 letters/digits/hyphens, e.g. game-night",
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(
+                "[enter] next  [esc] back",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(Text::from(lines)).alignment(Alignment::Center),
+            rows[0],
+        );
+        return;
+    }
+
     if app.entering_code {
         let lines = vec![
             Line::from("join by connection code"),
@@ -185,7 +225,7 @@ fn status_line(text: &str) -> Line<'static> {
     Line::from(Span::styled(format!(" {text}"), Style::default().fg(color)))
 }
 
-fn draw_chat(frame: &mut Frame, app: &App) {
+fn draw_chat(frame: &mut Frame, app: &mut App) {
     let root = frame.area();
     let vertical = Layout::default()
         .direction(Direction::Vertical)
@@ -203,6 +243,9 @@ fn draw_chat(frame: &mut Frame, app: &App) {
         .constraints([Constraint::Length(24), Constraint::Min(10)])
         .split(vertical[1]);
     draw_sidebar(frame, body[0], app);
+    // Record the message-area width so the app can compute rendered line
+    // heights for scroll anchoring.
+    app.msg_width = body[1].width.max(1) as usize;
     draw_messages(frame, body[1], app);
     draw_input(frame, vertical[2], app);
 }
@@ -305,13 +348,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_messages(frame: &mut Frame, area: Rect, app: &App) {
     let height = area.height as usize;
     let width = area.width.max(1) as usize;
-    let plans = layout::plan(
-        &app.chat.lines,
-        app.chat.self_id,
-        app.chat.max_capacity,
-        app.layout,
-        width,
-    );
+    let plans = layout::plan(&app.chat.lines, app.chat.max_capacity, app.layout, width);
     let rows: Vec<Line> = app
         .chat
         .lines
@@ -392,21 +429,32 @@ fn render_chat_card(l: &ChatLine, p: &LinePlan, width: usize) -> Vec<Line<'stati
     } else {
         theme::SYSTEM
     };
-    let gutter = || Span::styled("▎ ", Style::default().fg(gutter_color));
+    // Card background tinted by sender: self gets a cyan-dark bg, peers get
+    // the dark variant of their deterministic palette color.
+    let bg = if p.is_self {
+        theme::SELF_BG
+    } else {
+        l.sender_id.map(theme::sender_bg).unwrap_or(Color::Black)
+    };
+    let bg_style = Style::default().bg(bg);
+    let gutter = || Span::styled("▎ ", Style::default().fg(gutter_color).bg(bg));
     let name = l.sender.clone().unwrap_or_default();
     let name_color = p.sender_color.unwrap_or(Color::DarkGray);
 
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     rows.push(vec![
         gutter(),
-        Span::styled(format!("[{name}]"), Style::default().fg(name_color)),
+        Span::styled(format!("[{name}]"), Style::default().fg(name_color).bg(bg)),
     ]);
     for part in wrap_text(&l.text, body_wrap) {
-        rows.push(vec![gutter(), Span::raw(part)]);
+        rows.push(vec![gutter(), Span::styled(part, Style::default().bg(bg))]);
     }
     rows.push(vec![
         gutter(),
-        Span::styled(fmt_ts(l.ts), Style::default().fg(theme::TIMESTAMP_PEER)),
+        Span::styled(
+            fmt_ts(l.ts),
+            Style::default().fg(theme::TIMESTAMP_PEER).bg(bg),
+        ),
     ]);
 
     let block_w = rows.iter().map(|r| spans_width(r)).max().unwrap_or(0);
@@ -418,7 +466,13 @@ fn render_chat_card(l: &ChatLine, p: &LinePlan, width: usize) -> Vec<Line<'stati
     rows.into_iter()
         .map(|mut spans| {
             if pad > 0 {
-                spans.insert(0, Span::raw(" ".repeat(pad)));
+                spans.insert(0, Span::styled(" ".repeat(pad), bg_style));
+            }
+            // Fill the rest of the row so the tinted background spans the
+            // full message-area width.
+            let row_w = spans_width(&spans);
+            if row_w < width {
+                spans.push(Span::styled(" ".repeat(width - row_w), bg_style));
             }
             Line::from(spans)
         })
@@ -630,6 +684,7 @@ mod tests {
             text: text.into(),
             sender: Some("bob".into()),
             sender_id: Some(uuid::Uuid::new_v4()),
+            is_self: false,
         }
     }
 
