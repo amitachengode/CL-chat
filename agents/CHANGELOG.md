@@ -37,3 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   destroy and pending joins fail fast with `ChannelDestroyed`.
 - Registry files are owner-prefixed so concurrent instances sharing the
   directory no longer delete each other's announcements.
+
+### Changed
+
+- Network actor split into `src/net/manager/` submodules by role —
+  `mod.rs` (public API, actor core, sweep), `host.rs` (channel hosting,
+  handshake, members, teardown), `client.rs` (joins, chat, leave),
+  `announce.rs` (discovery fan-out), `tasks.rs` (spawned connection I/O).
+  Same single-actor architecture; no behavior change.

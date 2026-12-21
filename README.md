@@ -47,9 +47,11 @@ latest. `Ctrl+C` quits.
   handshake reject reasons (`BadVersion`, `BadCode`, `ChannelFull`,
   `ChannelDestroyed`).
 - `src/net/discovery.rs` — UDP broadcast announcements on port **47820**
-  (`channel_id`, `code_hash`, `mode`, `addr:port`, `member_count`).
+  (`channel_id`, `code_hash`, `mode`, `addr:port`, `member_count`) plus a
+  same-host file registry for broadcast-filtered networks.
 - `src/net/transport.rs` — framed TCP I/O, client handshake.
-- `src/net/manager.rs` — single actor owning channels/members/connections;
+- `src/net/manager/` — single actor owning channels/members/connections,
+  split by role (`mod.rs` core + `host.rs`/`client.rs`/`announce.rs`/`tasks.rs`);
   the UI talks to it only via bounded mpsc channels.
 - `src/app.rs`, `src/ui.rs`, `src/main.rs` — state machine, rendering, and the
   terminal guard (RAII + panic hook).

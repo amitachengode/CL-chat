@@ -13,7 +13,7 @@ Run the TUI with `cargo run`. See `README.md` for multi-terminal test instructio
 ## Hard Architecture Rules
 
 - **Never mix `ratatui` rendering with network I/O.** The TUI renders synchronously;
-  all networking lives in a dedicated tokio actor (`src/net/manager.rs`). UI and
+  all networking lives in a dedicated tokio actor (`src/net/manager/`). UI and
   network communicate **only** through bounded `tokio::sync::mpsc` channels.
 - **Always restore terminal state** (raw mode, alternate screen, cursor visibility)
   via an RAII guard *and* a panic hook installed before the alternate screen is
