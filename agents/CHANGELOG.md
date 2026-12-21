@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Chat input cursor movement (arrow keys, Home/End, insert mid-string).
 - Capacity-aware message layout: self/peer color markers (`▎` gutter, cyan
   timestamp, muted per-sender label colors), right-aligned self bubbles in
-  2-person rooms (~65% width cap, disabled under 80 columns), grouped
+  2-person rooms (~65% width cap, disabled only on very narrow terminals), grouped
   same-sender runs, centered system notices, and a `/align` (`/layout`)
   toggle cycling auto → split → stream. `src/ui.rs` split into
   `src/ui/{mod,layout,theme}.rs` with pure, unit-tested layout planning.

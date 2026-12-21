@@ -56,9 +56,11 @@ pub fn effective(mode: AlignMode, max_capacity: Option<u16>) -> AlignMode {
     }
 }
 
-/// Below this many viewport columns, right-aligned bubbles are disabled and
-/// everything falls back to full-width left-aligned text.
-pub const MIN_BUBBLE_COLS: usize = 80;
+/// Below this many message-area columns, right-aligned bubbles are disabled
+/// and everything falls back to full-width left-aligned text. The message
+/// area is `terminal width − 24` (peer sidebar), so 48 cols engages split
+/// mode on terminals as narrow as ~72 columns.
+pub const MIN_BUBBLE_COLS: usize = 48;
 /// Self-message blocks may occupy at most this fraction of the viewport.
 pub const SELF_BUBBLE_PCT: usize = 65;
 
@@ -239,10 +241,20 @@ mod tests {
     }
 
     #[test]
+    fn typical_terminal_width_splits() {
+        // 80-col terminal minus the 24-col sidebar = 56-col message area.
+        let me = Uuid::new_v4();
+        let lines = vec![chat(me, me, "hi")];
+        let plans = plan(&lines, Some(me), Some(2), AlignMode::Auto, 56);
+        assert!(plans[0].align_right);
+        assert!(plans[0].max_wrap.is_some());
+    }
+
+    #[test]
     fn narrow_terminal_disables_bubbles() {
         let me = Uuid::new_v4();
         let lines = vec![chat(me, me, "hi")];
-        let plans = plan(&lines, Some(me), Some(2), AlignMode::Auto, 60);
+        let plans = plan(&lines, Some(me), Some(2), AlignMode::Auto, 40);
         assert!(!plans[0].align_right);
         assert!(plans[0].max_wrap.is_none());
         assert!(plans[0].self_gutter); // gutter marker remains

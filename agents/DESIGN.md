@@ -121,8 +121,9 @@ color — never heavy row fills. Placement is capacity-aware:
 - **Group rooms (`None` or `> 2`):** unified left-aligned stream; consecutive
   messages from the same sender suppress the repeated `name:` label, and each
   sender gets a deterministic muted color (`theme::sender_color`).
-- **Narrow viewports (< 80 columns):** bubbles are disabled and everything
-  falls back to full-width left-aligned text.
+- **Narrow viewports (< ~48 columns of message width, i.e. terminals under
+  ~72 columns):** bubbles are disabled and everything falls back to
+  full-width left-aligned text.
 - System/join/leave notices render muted and centered.
 
 `/align` (alias `/layout`) cycles the user override: `auto` (default,
