@@ -6,11 +6,13 @@ use super::*;
 impl Actor {
     pub(super) async fn create_channel(
         &mut self,
-        mode: ChannelMode,
-    ) -> std::io::Result<(String, u16)> {
+        max_capacity: Option<u16>,
+    ) -> std::io::Result<(String, u16, Option<u16>)> {
+        // `Some(0)` is meaningless — treat it as unlimited.
+        let max_capacity = max_capacity.filter(|n| *n > 0);
         let (listener, bind_addr) = transport::bind_listener().await?;
         let port = bind_addr.port();
-        let code = code::generate(mode);
+        let code = code::generate(max_capacity);
         let channel_id = Uuid::new_v4();
         let inbound_tx = self.inbound_tx.clone();
         let accept_task = tokio::spawn(tasks::accept_loop(listener, channel_id, inbound_tx));
@@ -20,7 +22,7 @@ impl Actor {
                 id: channel_id,
                 code_hash: code::hash(&code),
                 code,
-                mode,
+                max_capacity,
                 tcp_port: port,
                 accept_task,
                 members: HashMap::new(),
@@ -28,7 +30,7 @@ impl Actor {
             },
         );
         self.push_announcements().await;
-        Ok((self.channels[&channel_id].code.clone(), port))
+        Ok((self.channels[&channel_id].code.clone(), port, max_capacity))
     }
 
     pub(super) fn on_accepted(&mut self, channel_id: Uuid, stream: TcpStream) {
@@ -60,7 +62,7 @@ impl Actor {
     ) {
         let pending = self.pending_conns.remove(&token);
         match self.validate_handshake(channel_id, &req) {
-            Ok((member_id, members, mode, code)) => {
+            Ok((member_id, members, code, max_capacity)) => {
                 let (out_tx, out_rx) = mpsc::channel::<Envelope>(self.cfg.conn_queue);
                 let info = MemberInfo {
                     id: member_id,
@@ -84,8 +86,8 @@ impl Actor {
                 }
                 let ack = HandshakeAck {
                     channel_id,
-                    mode,
                     code,
+                    max_capacity,
                     member_id,
                     members,
                 };
@@ -121,27 +123,29 @@ impl Actor {
     }
 
     /// Pure-ish validation: channel lookup + version + code + capacity.
+    /// Capacity is enforced atomically here — the member is only inserted
+    /// after this returns `Ok`, so a rejected join mutates nothing.
     fn validate_handshake(
         &self,
         channel_id: Uuid,
         req: &HandshakeReq,
-    ) -> Result<(Uuid, Vec<MemberInfo>, ChannelMode, String), RejectReason> {
+    ) -> Result<(Uuid, Vec<MemberInfo>, String, Option<u16>), RejectReason> {
         let Some(ch) = self.channels.get(&channel_id) else {
             return Err(RejectReason::ChannelDestroyed);
         };
         protocol::check_version(req.protocol_version)?;
-        let (req_mode, normalized) = code::parse(&req.code).map_err(|_| RejectReason::BadCode)?;
-        if req.mode != ch.mode || req_mode != ch.mode || normalized != ch.code {
+        let normalized = code::parse(&req.code).map_err(|_| RejectReason::BadCode)?;
+        if normalized != ch.code {
             return Err(RejectReason::BadCode);
         }
-        channel::admit(ch.mode, ch.members.len())?;
+        channel::admit(ch.max_capacity, ch.members.len())?;
         let member_id = Uuid::new_v4();
         let mut members: Vec<MemberInfo> = ch.members.values().map(|m| m.info.clone()).collect();
         members.push(MemberInfo {
             id: member_id,
             nickname: sanitize_nickname(&req.nickname),
         });
-        Ok((member_id, members, ch.mode, ch.code.clone()))
+        Ok((member_id, members, ch.code.clone(), ch.max_capacity))
     }
 
     pub(super) async fn on_member_frame(

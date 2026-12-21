@@ -9,7 +9,6 @@ use std::time::Duration;
 use clchat::app::{App, AppState};
 use clchat::net::discovery::DiscoveryConfig;
 use clchat::net::manager::{NetCommand, NetConfig, NetEndpoints, NetEvent};
-use clchat::net::protocol::ChannelMode;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::time::{timeout, Instant};
 
@@ -98,12 +97,14 @@ impl Node {
         }
     }
 
-    /// Wait for `ChannelCreated`; returns (code, mode, tcp_port).
-    async fn wait_created(&mut self) -> (String, ChannelMode, u16) {
+    /// Wait for `ChannelCreated`; returns (code, max_capacity, tcp_port).
+    async fn wait_created(&mut self) -> (String, Option<u16>, u16) {
         self.wait_for(Duration::from_secs(5), |ev| match ev {
-            NetEvent::ChannelCreated { code, mode, addr } => {
-                Some((code.clone(), *mode, addr.port()))
-            }
+            NetEvent::ChannelCreated {
+                code,
+                max_capacity,
+                addr,
+            } => Some((code.clone(), *max_capacity, addr.port())),
             _ => None,
         })
         .await
@@ -153,7 +154,7 @@ impl Node {
 }
 
 #[tokio::test]
-async fn p2p_full_lifecycle() {
+async fn capped_room_full_lifecycle() {
     let host_disco = free_port();
     let joiner_disco = free_port();
     let third_disco = free_port();
@@ -165,26 +166,27 @@ async fn p2p_full_lifecycle() {
     let mut joiner = Node::spawn(fast_net(joiner_disco, joiner_disco, local), "bob").await;
     let mut third = Node::spawn(fast_net(third_disco, third_disco, local), "carol").await;
 
-    // 1. Host creates a P2P channel and self-joins.
-    select_menu(&mut host.app, 1);
-    let (code, mode, tcp_port) = host.wait_created().await;
+    // 1. Host creates a private room (max 2) and self-joins.
+    select_menu(&mut host.app, 1); // "Create Private Chat (max 2)"
+    let (code, max_capacity, tcp_port) = host.wait_created().await;
     assert!(code.starts_with("P2-"), "code={code}");
-    assert_eq!(mode, ChannelMode::P2p);
+    assert_eq!(max_capacity, Some(2));
     let members = host.wait_joined().await;
     assert_eq!(members, 1);
-    assert_eq!(host.app.state, AppState::P2pChat);
+    assert_eq!(host.app.state, AppState::Chat);
     assert_eq!(host.app.chat.code, code);
+    assert_eq!(host.app.chat.max_capacity, Some(2));
     host.drain();
     joiner.drain();
     third.drain();
 
     // 2. Joiner types the code; discovery resolves it on the LAN.
-    select_menu(&mut joiner.app, 2); // Join by Code
+    select_menu(&mut joiner.app, 3); // Join by Code
     type_str(&mut joiner.app, &code);
     press(&mut joiner.app, KeyCode::Enter);
     let members = joiner.wait_joined().await;
     assert_eq!(members, 2);
-    assert_eq!(joiner.app.state, AppState::P2pChat);
+    assert_eq!(joiner.app.state, AppState::Chat);
     host.drain();
     joiner.drain();
 
@@ -204,7 +206,7 @@ async fn p2p_full_lifecycle() {
     assert_eq!(host.app.chat.members.len(), 2);
     assert_eq!(joiner.app.chat.members.len(), 2);
 
-    // 4. Third joiner is rejected: P2P cap is 2.
+    // 4. Third joiner is rejected: room cap is 2.
     let _ = third
         .endpoints
         .commands
@@ -233,7 +235,7 @@ async fn p2p_full_lifecycle() {
     .await;
     host.drain();
 
-    // Channel still accepts? No — P2P cap is 2 and one slot is free, so a new
+    // Channel still accepts? No — cap is 2 and one slot is free, so a new
     // joiner WOULD be admitted. Skip that; proceed to final teardown.
 
     // 6. Host leaves -> zero members -> channel destroyed.
@@ -273,18 +275,18 @@ async fn room_chat_fanout() {
 
     // Host creates a room.
     select_menu(&mut host.app, 0);
-    let (code, mode, tcp_port) = host.wait_created().await;
+    let (code, max_capacity, tcp_port) = host.wait_created().await;
     assert!(code.starts_with("RM-"), "code={code}");
-    assert_eq!(mode, ChannelMode::Room);
+    assert_eq!(max_capacity, None);
     host.wait_joined().await;
     host.drain();
 
     // j1 joins via discovery.
-    select_menu(&mut j1.app, 2);
+    select_menu(&mut j1.app, 3);
     type_str(&mut j1.app, &code);
     press(&mut j1.app, KeyCode::Enter);
     assert_eq!(j1.wait_joined().await, 2);
-    assert_eq!(j1.app.state, AppState::RoomChat);
+    assert_eq!(j1.app.state, AppState::Chat);
     host.drain();
     j1.drain();
 
@@ -335,14 +337,14 @@ async fn bad_code_and_unknown_channel() {
     let mut node = Node::spawn(fast_net(a, b, tmp.path()), "dave").await;
 
     // Invalid code format -> InvalidCode.
-    select_menu(&mut node.app, 2);
+    select_menu(&mut node.app, 3);
     type_str(&mut node.app, "garbage");
     press(&mut node.app, KeyCode::Enter);
     let fail = node.wait_join_failed().await;
     assert!(fail.contains("InvalidCode"), "{fail}");
 
     // Well-formed but nonexistent code -> NotFound after discovery timeout.
-    select_menu(&mut node.app, 2);
+    select_menu(&mut node.app, 3);
     type_str(&mut node.app, "RM-AAAA-AAA");
     press(&mut node.app, KeyCode::Enter);
     let fail = node.wait_join_failed().await;
@@ -364,7 +366,7 @@ async fn abrupt_disconnect_evicts_after_grace() {
     host.wait_joined().await;
     host.drain();
 
-    select_menu(&mut joiner.app, 2);
+    select_menu(&mut joiner.app, 3);
     type_str(&mut joiner.app, &code);
     press(&mut joiner.app, KeyCode::Enter);
     joiner.wait_joined().await;
@@ -390,6 +392,82 @@ async fn abrupt_disconnect_evicts_after_grace() {
 
     // Channel still alive with host as sole member (not destroyed).
     host.drain();
-    assert_eq!(host.app.state, AppState::P2pChat);
+    assert_eq!(host.app.state, AppState::Chat);
     assert!(host.app.chat.connected);
+}
+
+#[tokio::test]
+async fn limited_room_rejects_over_capacity() {
+    let host_disco = free_port();
+    let j1_disco = free_port();
+    let j2_disco = free_port();
+    let j3_disco = free_port();
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path();
+
+    let mut host = Node::spawn(fast_net(host_disco, j1_disco, local), "alice").await;
+    let mut j1 = Node::spawn(fast_net(j1_disco, j1_disco, local), "bob").await;
+    let mut j2 = Node::spawn(fast_net(j2_disco, j2_disco, local), "carol").await;
+    let mut j3 = Node::spawn(fast_net(j3_disco, j3_disco, local), "dave").await;
+
+    // Host creates a room with an explicit limit of 3 via the capacity prompt.
+    select_menu(&mut host.app, 2); // "Create Room with Limit…"
+    type_str(&mut host.app, "3");
+    press(&mut host.app, KeyCode::Enter);
+    let (code, max_capacity, tcp_port) = host.wait_created().await;
+    assert!(code.starts_with("RM-"), "code={code}");
+    assert_eq!(max_capacity, Some(3));
+    host.wait_joined().await;
+    host.drain();
+    j1.drain();
+    j2.drain();
+    j3.drain();
+
+    // j1 joins via discovery; j2 joins directly (discovery port is taken).
+    select_menu(&mut j1.app, 3);
+    type_str(&mut j1.app, &code);
+    press(&mut j1.app, KeyCode::Enter);
+    assert_eq!(j1.wait_joined().await, 2);
+    host.drain();
+    j1.drain();
+
+    let _ = j2
+        .endpoints
+        .commands
+        .send(NetCommand::JoinDirect {
+            code: code.clone(),
+            nickname: "carol".into(),
+            addr: SocketAddr::from(([127, 0, 0, 1], tcp_port)),
+        })
+        .await;
+    assert_eq!(j2.wait_joined().await, 3);
+    host.drain();
+    j1.drain();
+    j2.drain();
+
+    // Room is now full (3/3): the 4th joiner is rejected with ChannelFull and
+    // existing members are untouched.
+    let _ = j3
+        .endpoints
+        .commands
+        .send(NetCommand::JoinDirect {
+            code: code.clone(),
+            nickname: "dave".into(),
+            addr: SocketAddr::from(([127, 0, 0, 1], tcp_port)),
+        })
+        .await;
+    let fail = j3.wait_join_failed().await;
+    assert!(
+        fail.contains("ChannelFull"),
+        "expected ChannelFull, got {fail}"
+    );
+    assert_eq!(j3.app.state, AppState::ChannelSelect);
+
+    // Roster unchanged on all members.
+    host.drain();
+    j1.drain();
+    j2.drain();
+    assert_eq!(host.app.chat.members.len(), 3);
+    assert_eq!(j1.app.chat.members.len(), 3);
+    assert_eq!(j2.app.chat.members.len(), 3);
 }

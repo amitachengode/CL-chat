@@ -1,25 +1,26 @@
 //! Pure channel state-transition rules — no I/O, fully unit-testable.
 
-use super::protocol::{ChannelMode, RejectReason};
+use super::protocol::RejectReason;
 
-/// Maximum members in a room channel. Generous bound to limit resource use;
-/// not a product requirement.
+/// Absolute hard bound on members in any room, applied even when the room was
+/// created with `max_capacity = None` ("unbounded"). This is a resource
+/// safety ceiling, not a product limit — LAN rooms are expected to stay far
+/// below it.
 pub const ROOM_CAP: usize = 64;
-/// Strict capacity of a peer-to-peer channel.
-pub const P2P_CAP: usize = 2;
 
-/// Capacity for a mode.
-pub fn capacity(mode: ChannelMode) -> usize {
-    match mode {
-        ChannelMode::Room => ROOM_CAP,
-        ChannelMode::P2p => P2P_CAP,
-    }
+/// Effective participant limit for a room: the user-chosen `max_capacity`
+/// (`None` = unlimited) clamped to the absolute [`ROOM_CAP`] ceiling.
+pub fn effective_capacity(max_capacity: Option<u16>) -> usize {
+    max_capacity
+        .map(|n| n as usize)
+        .unwrap_or(usize::MAX)
+        .min(ROOM_CAP)
 }
 
-/// Decide whether a new member may join a channel that currently has
+/// Decide whether a new member may join a room that currently has
 /// `current_members` members. Pure function — the actor applies the result.
-pub fn admit(mode: ChannelMode, current_members: usize) -> Result<(), RejectReason> {
-    if current_members >= capacity(mode) {
+pub fn admit(max_capacity: Option<u16>, current_members: usize) -> Result<(), RejectReason> {
+    if current_members >= effective_capacity(max_capacity) {
         Err(RejectReason::ChannelFull)
     } else {
         Ok(())
@@ -38,21 +39,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn p2p_cap_is_two() {
-        assert!(admit(ChannelMode::P2p, 0).is_ok());
-        assert!(admit(ChannelMode::P2p, 1).is_ok());
-        assert_eq!(admit(ChannelMode::P2p, 2), Err(RejectReason::ChannelFull));
-        assert_eq!(admit(ChannelMode::P2p, 3), Err(RejectReason::ChannelFull));
+    fn capacity_two_room() {
+        assert!(admit(Some(2), 0).is_ok());
+        assert!(admit(Some(2), 1).is_ok());
+        assert_eq!(admit(Some(2), 2), Err(RejectReason::ChannelFull));
+        assert_eq!(admit(Some(2), 3), Err(RejectReason::ChannelFull));
     }
 
     #[test]
-    fn room_cap_is_generous() {
-        assert!(admit(ChannelMode::Room, 0).is_ok());
-        assert!(admit(ChannelMode::Room, ROOM_CAP - 1).is_ok());
-        assert_eq!(
-            admit(ChannelMode::Room, ROOM_CAP),
-            Err(RejectReason::ChannelFull)
-        );
+    fn arbitrary_capacity() {
+        assert!(admit(Some(3), 0).is_ok());
+        assert!(admit(Some(3), 1).is_ok());
+        assert!(admit(Some(3), 2).is_ok());
+        assert_eq!(admit(Some(3), 3), Err(RejectReason::ChannelFull));
+        assert_eq!(admit(Some(1), 1), Err(RejectReason::ChannelFull));
+    }
+
+    #[test]
+    fn unlimited_room_uses_hard_ceiling() {
+        assert!(admit(None, 0).is_ok());
+        assert!(admit(None, ROOM_CAP - 1).is_ok());
+        assert_eq!(admit(None, ROOM_CAP), Err(RejectReason::ChannelFull));
+        // An explicit cap above ROOM_CAP is clamped to the ceiling.
+        assert_eq!(admit(Some(1000), ROOM_CAP), Err(RejectReason::ChannelFull));
+        assert_eq!(effective_capacity(Some(1000)), ROOM_CAP);
     }
 
     #[test]

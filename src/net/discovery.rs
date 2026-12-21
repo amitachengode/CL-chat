@@ -24,8 +24,6 @@ use tokio::time::{self, MissedTickBehavior};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use super::protocol::ChannelMode;
-
 /// UDP port used for discovery announcements in production.
 pub const DISCOVERY_PORT: u16 = 47820;
 
@@ -84,7 +82,8 @@ pub struct Announcement {
     pub channel_id: Uuid,
     /// Hash of the connection code — the raw code is never broadcast.
     pub code_hash: String,
-    pub mode: ChannelMode,
+    /// Participant limit chosen at creation; `None` = unlimited.
+    pub max_capacity: Option<u16>,
     /// TCP endpoint (`ip:port`) joiners should connect to.
     pub addr: SocketAddr,
     pub member_count: u32,

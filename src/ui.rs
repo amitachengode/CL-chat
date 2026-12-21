@@ -8,14 +8,13 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{sanitize, App, AppState, ChatLine, LineKind};
-use crate::net::protocol::ChannelMode;
 
 /// Draw the whole frame for the current app state.
 pub fn draw(frame: &mut Frame, app: &App) {
     match app.state {
         AppState::PromptUsername => draw_username(frame, app),
         AppState::ChannelSelect => draw_select(frame, app),
-        AppState::RoomChat | AppState::P2pChat => draw_chat(frame, app),
+        AppState::Chat => draw_chat(frame, app),
     }
 }
 
@@ -92,6 +91,36 @@ fn draw_select(frame: &mut Frame, app: &App) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(3)])
         .split(inner);
+
+    if app.entering_capacity {
+        let lines = vec![
+            Line::from("create room with a participant limit"),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("> ", Style::default().fg(Color::Cyan)),
+                Span::raw(&app.capacity_input),
+                Span::styled("█", Style::default().fg(Color::DarkGray)),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                "e.g. 2 for private, 5 for a small group",
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(
+                "blank/0/none/unlimited = no limit",
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(
+                "[enter] create  [esc] back",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(Text::from(lines)).alignment(Alignment::Center),
+            rows[0],
+        );
+        return;
+    }
 
     if app.entering_code {
         let lines = vec![
@@ -173,16 +202,17 @@ fn draw_chat(frame: &mut Frame, app: &App) {
 }
 
 fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App) {
-    let mode = app
-        .chat
-        .mode
-        .or(match app.state {
-            AppState::RoomChat => Some(ChannelMode::Room),
-            AppState::P2pChat => Some(ChannelMode::P2p),
-            _ => None,
-        })
-        .map(|m| m.badge())
-        .unwrap_or("---");
+    // Private rooms (exactly 2 participants allowed) get their own badge;
+    // every other room is a group room.
+    let badge = if app.chat.max_capacity == Some(2) {
+        "PRIVATE"
+    } else {
+        "ROOM"
+    };
+    let cap_text = match app.chat.max_capacity {
+        Some(n) => format!("{}/{}", app.chat.members.len(), n),
+        None => format!("{}/∞", app.chat.members.len()),
+    };
 
     let status_color = if app.chat.status == "connected" {
         Color::Green
@@ -194,7 +224,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App) {
 
     let mut spans = vec![
         Span::styled(
-            format!(" {mode} "),
+            format!(" {badge} "),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::White)
@@ -202,11 +232,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         ),
         Span::raw(format!(" {}", app.chat.code)),
         Span::styled(
-            format!(
-                "  ·  {} peer{}",
-                app.chat.members.len(),
-                if app.chat.members.len() == 1 { "" } else { "s" }
-            ),
+            format!("  ·  {cap_text} peers"),
             Style::default().fg(Color::DarkGray),
         ),
         Span::styled(

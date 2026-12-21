@@ -8,20 +8,21 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::net::manager::{JoinError, NetCommand, NetEvent};
-use crate::net::protocol::{ChannelMode, MemberInfo, RejectReason};
+use crate::net::protocol::{MemberInfo, RejectReason};
 
 /// Top-level screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppState {
     PromptUsername,
     ChannelSelect,
-    RoomChat,
-    P2pChat,
+    /// Unified room chat — capacity (`max_capacity`) distinguishes private
+    /// (2) and group rooms; there is no separate P2P mode anymore.
+    Chat,
 }
 
 impl AppState {
     pub fn is_chat(self) -> bool {
-        matches!(self, AppState::RoomChat | AppState::P2pChat)
+        matches!(self, AppState::Chat)
     }
 }
 
@@ -44,7 +45,8 @@ pub struct ChatLine {
 /// Everything the chat screen needs.
 #[derive(Debug, Default)]
 pub struct ChatState {
-    pub mode: Option<ChannelMode>,
+    /// Participant limit of the active room; `None` = unlimited.
+    pub max_capacity: Option<u16>,
     pub code: String,
     /// Transient status shown in the status bar ("connecting…", "connected"…).
     pub status: String,
@@ -168,7 +170,31 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
 const MAX_INPUT: usize = 1024;
 const MAX_NICK: usize = 32;
 const MAX_LINES: usize = 1000;
-const MENU: [&str; 3] = ["Create Room Chat", "Create P2P Chat", "Join by Code"];
+const MENU: [&str; 4] = [
+    "Create Room Chat",
+    "Create Private Chat (max 2)",
+    "Create Room with Limit…",
+    "Join by Code",
+];
+
+/// Error returned by [`parse_capacity`] for unparseable input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidCapacity;
+
+/// Parse the optional capacity entered at the "Create Room with Limit…"
+/// prompt. Blank, `0`, `none`, or `unlimited` mean uncapped (`Ok(None)`);
+/// a positive integer means `Some(n)`. Anything else is an error.
+pub fn parse_capacity(input: &str) -> Result<Option<u16>, InvalidCapacity> {
+    let t = input.trim().to_lowercase();
+    if t.is_empty() || t == "none" || t == "unlimited" || t == "inf" || t == "∞" {
+        return Ok(None);
+    }
+    match t.parse::<u16>() {
+        Ok(0) => Ok(None),
+        Ok(n) => Ok(Some(n)),
+        Err(_) => Err(InvalidCapacity),
+    }
+}
 
 pub struct App {
     pub state: AppState,
@@ -181,6 +207,9 @@ pub struct App {
     /// True while the "Join by Code" entry field is active.
     pub entering_code: bool,
     pub code_input: String,
+    /// True while the "Create Room with Limit…" capacity field is active.
+    pub entering_capacity: bool,
+    pub capacity_input: String,
     pub chat: ChatState,
     pub quitting: bool,
     net: mpsc::Sender<NetCommand>,
@@ -196,6 +225,8 @@ impl App {
             menu_index: 0,
             entering_code: false,
             code_input: String::new(),
+            entering_capacity: false,
+            capacity_input: String::new(),
             chat: ChatState::default(),
             quitting: false,
             net,
@@ -211,7 +242,7 @@ impl App {
         match self.state {
             AppState::PromptUsername => self.key_username(key),
             AppState::ChannelSelect => self.key_select(key),
-            AppState::RoomChat | AppState::P2pChat => self.key_chat(key),
+            AppState::Chat => self.key_chat(key),
         }
     }
 
@@ -240,6 +271,39 @@ impl App {
     }
 
     fn key_select(&mut self, key: KeyEvent) {
+        if self.entering_capacity {
+            match key.code {
+                KeyCode::Char(c) if !ctrl(key) && !c.is_control() => {
+                    if self.capacity_input.len() < 8 {
+                        self.capacity_input.push(c);
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.capacity_input.pop();
+                }
+                KeyCode::Enter => {
+                    let input = self.capacity_input.trim().to_string();
+                    self.capacity_input.clear();
+                    match parse_capacity(&input) {
+                        Ok(cap) => {
+                            self.entering_capacity = false;
+                            self.start_create(cap);
+                        }
+                        Err(InvalidCapacity) => {
+                            self.entering_capacity = false;
+                            self.select_status =
+                                "invalid limit — enter a number, 0, or 'unlimited'".into();
+                        }
+                    }
+                }
+                KeyCode::Esc => {
+                    self.entering_capacity = false;
+                    self.capacity_input.clear();
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.entering_code {
             match key.code {
                 KeyCode::Char(c) if !ctrl(key) && !c.is_control() => {
@@ -279,8 +343,13 @@ impl App {
                 self.menu_index = (self.menu_index + 1) % MENU.len();
             }
             KeyCode::Enter => match self.menu_index {
-                0 => self.start_create(ChannelMode::Room),
-                1 => self.start_create(ChannelMode::P2p),
+                0 => self.start_create(None),
+                1 => self.start_create(Some(2)),
+                2 => {
+                    self.entering_capacity = true;
+                    self.capacity_input.clear();
+                    self.select_status = String::new();
+                }
                 _ => {
                     self.entering_code = true;
                     self.code_input.clear();
@@ -445,13 +514,14 @@ impl App {
         self.quitting = true;
     }
 
-    fn start_create(&mut self, mode: ChannelMode) {
-        self.select_status = match mode {
-            ChannelMode::Room => "creating room…".into(),
-            ChannelMode::P2p => "creating p2p channel…".into(),
+    fn start_create(&mut self, max_capacity: Option<u16>) {
+        self.select_status = match max_capacity {
+            None => "creating room…".into(),
+            Some(2) => "creating private channel (max 2)…".into(),
+            Some(n) => format!("creating room (max {n})…"),
         };
         let _ = self.net.try_send(NetCommand::CreateChannel {
-            mode,
+            max_capacity,
             nickname: self.username.clone(),
         });
     }
@@ -461,9 +531,12 @@ impl App {
         self.select_status = status;
         self.entering_code = false;
         self.code_input.clear();
+        self.entering_capacity = false;
+        self.capacity_input.clear();
         self.chat.connected = false;
         self.chat.members.clear();
         self.chat.self_id = None;
+        self.chat.max_capacity = None;
         self.chat.status.clear();
     }
 
@@ -471,13 +544,15 @@ impl App {
 
     pub fn handle_net_event(&mut self, ev: NetEvent) {
         match ev {
-            NetEvent::ChannelCreated { code, mode, .. } => {
+            NetEvent::ChannelCreated {
+                code, max_capacity, ..
+            } => {
                 self.chat.code = code;
-                self.chat.mode = Some(mode);
+                self.chat.max_capacity = max_capacity;
                 self.chat.status = "waiting for connection…".into();
             }
             NetEvent::Joined {
-                mode,
+                max_capacity,
                 code,
                 member_id,
                 members,
@@ -486,7 +561,7 @@ impl App {
                 self.chat.lines.clear();
                 self.chat.input.clear();
                 self.chat.cursor = 0;
-                self.chat.mode = Some(mode);
+                self.chat.max_capacity = max_capacity;
                 self.chat.code = code.clone();
                 self.chat.members = members;
                 self.chat.self_id = Some(member_id);
@@ -494,10 +569,7 @@ impl App {
                 self.chat.status = "connected".into();
                 self.chat.scroll_up = 0;
                 self.chat.unread = 0;
-                self.state = match mode {
-                    ChannelMode::Room => AppState::RoomChat,
-                    ChannelMode::P2p => AppState::P2pChat,
-                };
+                self.state = AppState::Chat;
                 let n = self.chat.members.len();
                 self.push_line(
                     LineKind::System,
@@ -571,7 +643,7 @@ impl App {
         // Auto-follow: if at bottom already, nothing to do — scroll_up stays 0.
     }
 
-    pub fn menu_items(&self) -> [&'static str; 3] {
+    pub fn menu_items(&self) -> [&'static str; 4] {
         MENU
     }
 }
@@ -663,7 +735,7 @@ mod tests {
         assert_eq!(a.menu_index, 1);
         a.handle_key(key(KeyCode::Up));
         a.handle_key(key(KeyCode::Up));
-        assert_eq!(a.menu_index, 2); // wraps
+        assert_eq!(a.menu_index, 3); // wraps (4 items)
     }
 
     #[test]
@@ -671,7 +743,8 @@ mod tests {
         let mut a = app();
         type_str(&mut a, "x");
         a.handle_key(key(KeyCode::Enter));
-        // select "Join by Code" (index 2)
+        // select "Join by Code" (index 3)
+        a.handle_key(key(KeyCode::Down));
         a.handle_key(key(KeyCode::Down));
         a.handle_key(key(KeyCode::Down));
         a.handle_key(key(KeyCode::Enter));
@@ -685,7 +758,7 @@ mod tests {
     #[test]
     fn chat_scrollback_and_unread() {
         let mut a = app();
-        a.state = AppState::RoomChat;
+        a.state = AppState::Chat;
         a.chat.scroll_up = 5;
         a.handle_net_event(NetEvent::Chat {
             member_id: Uuid::new_v4(),
@@ -702,8 +775,54 @@ mod tests {
     #[test]
     fn quit_sends_leave_in_chat() {
         let mut a = app();
-        a.state = AppState::P2pChat;
+        a.state = AppState::Chat;
         a.quit();
         assert!(a.quitting);
+    }
+
+    #[test]
+    fn capacity_parsing() {
+        // Unlimited spellings.
+        for s in ["", "  ", "0", "none", "None", "unlimited", "inf", "∞"] {
+            assert_eq!(parse_capacity(s), Ok(None), "input={s:?}");
+        }
+        // Positive integers.
+        assert_eq!(parse_capacity("2"), Ok(Some(2)));
+        assert_eq!(parse_capacity("  5 "), Ok(Some(5)));
+        assert_eq!(parse_capacity("64"), Ok(Some(64)));
+        // Invalid input.
+        for s in ["abc", "-1", "1.5", "99999", "2x"] {
+            assert_eq!(parse_capacity(s), Err(InvalidCapacity), "input={s:?}");
+        }
+    }
+
+    #[test]
+    fn capacity_prompt_flow() {
+        let mut a = app();
+        type_str(&mut a, "x");
+        a.handle_key(key(KeyCode::Enter));
+        // "Create Room with Limit…" is index 2.
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Enter));
+        assert!(a.entering_capacity);
+        type_str(&mut a, "3");
+        a.handle_key(key(KeyCode::Enter));
+        assert!(!a.entering_capacity);
+        assert!(a.select_status.contains("max 3"));
+    }
+
+    #[test]
+    fn capacity_prompt_rejects_garbage() {
+        let mut a = app();
+        type_str(&mut a, "x");
+        a.handle_key(key(KeyCode::Enter));
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Down));
+        a.handle_key(key(KeyCode::Enter));
+        type_str(&mut a, "abc");
+        a.handle_key(key(KeyCode::Enter));
+        assert!(!a.entering_capacity);
+        assert!(a.select_status.contains("invalid"));
     }
 }

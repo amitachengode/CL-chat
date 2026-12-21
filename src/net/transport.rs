@@ -100,14 +100,9 @@ pub async fn client_handshake(
 
 /// Build a `HandshakeReq` for `code`/`nickname`. `code` must already be
 /// normalized (use `code::parse` first).
-pub fn make_handshake_req(
-    mode: super::protocol::ChannelMode,
-    code: &str,
-    nickname: &str,
-) -> HandshakeReq {
+pub fn make_handshake_req(code: &str, nickname: &str) -> HandshakeReq {
     HandshakeReq {
         protocol_version: PROTOCOL_VERSION,
-        mode,
         code: code::normalize(code),
         nickname: nickname.to_string(),
     }

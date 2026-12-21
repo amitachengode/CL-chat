@@ -8,28 +8,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Current protocol version. Bumped on any breaking wire change.
-pub const PROTOCOL_VERSION: u16 = 1;
-
-/// Channel mode, also encoded in connection codes (`RM-`/`P2-`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChannelMode {
-    /// 1-to-N room chat.
-    Room,
-    /// Strict 2-participant peer-to-peer chat.
-    #[serde(rename = "p2p")]
-    P2p,
-}
-
-impl ChannelMode {
-    /// Short uppercase badge used in the UI status bar.
-    pub fn badge(self) -> &'static str {
-        match self {
-            ChannelMode::Room => "ROOM",
-            ChannelMode::P2p => "P2P",
-        }
-    }
-}
+/// v2: unified room model — `mode` removed, `max_capacity` added to
+/// `HandshakeAck` and discovery announcements.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// A connected member as seen by peers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,8 +22,7 @@ pub struct MemberInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakeReq {
     pub protocol_version: u16,
-    pub mode: ChannelMode,
-    /// Raw (normalized) connection code, e.g. `RM-ABCD-234`.
+    /// Normalized connection code, e.g. `RM-ABCD-234` or `P2-ABCD-234`.
     pub code: String,
     pub nickname: String,
 }
@@ -50,8 +30,9 @@ pub struct HandshakeReq {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakeAck {
     pub channel_id: Uuid,
-    pub mode: ChannelMode,
     pub code: String,
+    /// Participant limit chosen at creation; `None` = unlimited.
+    pub max_capacity: Option<u16>,
     /// Server-assigned id for this connection.
     pub member_id: Uuid,
     /// Current member roster (includes the joiner).
@@ -64,9 +45,9 @@ pub struct HandshakeAck {
 pub enum RejectReason {
     /// Peer speaks an incompatible protocol version.
     BadVersion,
-    /// Code/mode did not match the channel.
+    /// Code did not match the channel.
     BadCode,
-    /// Channel is at capacity (always for the 3rd+ P2P joiner).
+    /// Channel is at its participant limit.
     ChannelFull,
     /// Channel was destroyed while the join was in flight.
     ChannelDestroyed,
@@ -154,14 +135,13 @@ mod tests {
         vec![
             Envelope::HandshakeReq(HandshakeReq {
                 protocol_version: PROTOCOL_VERSION,
-                mode: ChannelMode::Room,
                 code: "RM-ABCD-234".into(),
                 nickname: "amit".into(),
             }),
             Envelope::HandshakeAck(HandshakeAck {
                 channel_id: Uuid::new_v4(),
-                mode: ChannelMode::P2p,
                 code: "P2-ABCD-234".into(),
+                max_capacity: Some(2),
                 member_id: Uuid::new_v4(),
                 members: vec![MemberInfo {
                     id: Uuid::new_v4(),

@@ -19,8 +19,8 @@ use super::channel;
 use super::code;
 use super::discovery::{self, Announcement, DiscoveryConfig};
 use super::protocol::{
-    self, ChannelMode, ChatMessage, Envelope, HandshakeAck, HandshakeReject, HandshakeReq,
-    Heartbeat, MemberInfo, RejectReason, SystemKind, SystemMessage,
+    self, ChatMessage, Envelope, HandshakeAck, HandshakeReject, HandshakeReq, Heartbeat,
+    MemberInfo, RejectReason, SystemKind, SystemMessage,
 };
 use super::transport;
 
@@ -68,8 +68,12 @@ impl Default for NetConfig {
 /// Commands from the app into the network actor.
 #[derive(Debug)]
 pub enum NetCommand {
-    /// Create and host a new channel, then connect to it locally.
-    CreateChannel { mode: ChannelMode, nickname: String },
+    /// Create and host a new room, then connect to it locally.
+    /// `max_capacity`: `None` = unlimited, `Some(n)` = capped at `n` members.
+    CreateChannel {
+        max_capacity: Option<u16>,
+        nickname: String,
+    },
     /// Resolve `code` via LAN discovery and join it.
     JoinChannel { code: String, nickname: String },
     /// Join `code` at a known address, bypassing discovery (tests/admin).
@@ -113,12 +117,12 @@ pub enum NetEvent {
     /// A hosted channel's listener is up (self-join still in flight).
     ChannelCreated {
         code: String,
-        mode: ChannelMode,
+        max_capacity: Option<u16>,
         addr: SocketAddr,
     },
     /// Our client connection completed the handshake.
     Joined {
-        mode: ChannelMode,
+        max_capacity: Option<u16>,
         code: String,
         member_id: Uuid,
         members: Vec<MemberInfo>,
@@ -214,7 +218,8 @@ struct Channel {
     /// Immutable connection code (normalized). Never mutated after creation.
     code: String,
     code_hash: String,
-    mode: ChannelMode,
+    /// Participant limit chosen at creation; `None` = unlimited.
+    max_capacity: Option<u16>,
     /// TCP listen port (bound on 0.0.0.0).
     tcp_port: u16,
     accept_task: JoinHandle<()>,
@@ -414,21 +419,24 @@ impl Actor {
             _ => {}
         }
         match cmd {
-            NetCommand::CreateChannel { mode, nickname } => {
+            NetCommand::CreateChannel {
+                max_capacity,
+                nickname,
+            } => {
                 self.nickname = nickname;
                 if self.client.is_some() {
                     self.emit(NetEvent::JoinFailed(JoinError::AlreadyInChannel));
                     return true;
                 }
-                match self.create_channel(mode).await {
-                    Ok((code, port)) => {
+                match self.create_channel(max_capacity).await {
+                    Ok((code, port, cap)) => {
                         self.emit(NetEvent::ChannelCreated {
                             code: code.clone(),
-                            mode,
+                            max_capacity: cap,
                             addr: SocketAddr::from(([0, 0, 0, 0], port)),
                         });
                         // Connect to ourselves so hosting counts as membership.
-                        let req = transport::make_handshake_req(mode, &code, &self.nickname);
+                        let req = transport::make_handshake_req(&code, &self.nickname);
                         tasks::spawn_client_connect(
                             SocketAddr::from(([127, 0, 0, 1], port)),
                             req,

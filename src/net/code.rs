@@ -9,12 +9,12 @@ use std::hash::{Hash, Hasher};
 
 use rand::Rng;
 
-use super::protocol::ChannelMode;
-
-/// Prefix for room (1-to-N) channel codes.
+/// Prefix for unlimited/group room codes.
 pub const ROOM_PREFIX: &str = "RM";
-/// Prefix for peer-to-peer (1-to-1) channel codes.
+/// Prefix for two-participant (private) room codes.
 pub const P2P_PREFIX: &str = "P2";
+/// Capacity that earns the private `P2-` prefix.
+pub const PRIVATE_CAPACITY: u16 = 2;
 
 /// Unambiguous alphabet: no `0/O`, `1/I/L`, `U/V`-style lookalikes.
 const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -28,16 +28,19 @@ pub enum CodeError {
     Empty,
     /// Input did not match `XX-XXXX-XXX` shape or contained bad characters.
     BadFormat,
-    /// Prefix was not a known mode prefix (`RM` or `P2`).
+    /// Prefix was not `RM` or `P2`.
     UnknownPrefix,
 }
 
-/// Generate a fresh collision-resistant connection code for `mode`.
-pub fn generate(mode: ChannelMode) -> String {
+/// Generate a fresh collision-resistant connection code. Rooms capped at
+/// exactly [`PRIVATE_CAPACITY`] participants get the `P2-` prefix so private
+/// invites are recognizable; everything else gets `RM-`.
+pub fn generate(max_capacity: Option<u16>) -> String {
     let mut rng = rand::rng();
-    let prefix = match mode {
-        ChannelMode::Room => ROOM_PREFIX,
-        ChannelMode::P2p => P2P_PREFIX,
+    let prefix = if max_capacity == Some(PRIVATE_CAPACITY) {
+        P2P_PREFIX
+    } else {
+        ROOM_PREFIX
     };
     let mut body = String::with_capacity(BODY_LEN + 1);
     for i in 0..BODY_LEN {
@@ -61,18 +64,18 @@ pub fn normalize(input: &str) -> String {
         .collect()
 }
 
-/// Parse and normalize a user-entered code. Returns the canonical code and its
-/// channel mode derived from the prefix.
-pub fn parse(input: &str) -> Result<(ChannelMode, String), CodeError> {
+/// Parse and normalize a user-entered code, returning the canonical code.
+/// Both `RM-` and `P2-` prefixes are accepted — they are cosmetic markers of
+/// the room's capacity, not separate channel kinds.
+pub fn parse(input: &str) -> Result<String, CodeError> {
     let normalized = normalize(input);
     if normalized.is_empty() {
         return Err(CodeError::Empty);
     }
-    let mode = match normalized.get(..2) {
-        Some(ROOM_PREFIX) => ChannelMode::Room,
-        Some(P2P_PREFIX) => ChannelMode::P2p,
+    match normalized.get(..2) {
+        Some(ROOM_PREFIX) | Some(P2P_PREFIX) => {}
         _ => return Err(CodeError::UnknownPrefix),
-    };
+    }
     if normalized.len() != 2 + 1 + BODY_LEN + 1 || normalized.as_bytes()[2] != b'-' {
         return Err(CodeError::BadFormat);
     }
@@ -88,7 +91,7 @@ pub fn parse(input: &str) -> Result<(ChannelMode, String), CodeError> {
     if !alphabet_ok {
         return Err(CodeError::BadFormat);
     }
-    Ok((mode, normalized))
+    Ok(normalized)
 }
 
 /// Stable hash of a normalized code, used in discovery announcements so the
@@ -107,17 +110,17 @@ mod tests {
     #[test]
     fn generate_produces_prefixed_codes() {
         for _ in 0..200 {
-            let room = generate(ChannelMode::Room);
+            let room = generate(None);
             assert!(room.starts_with("RM-"), "{room}");
             assert_eq!(room.len(), 11);
-            let (mode, code) = parse(&room).unwrap();
-            assert_eq!(mode, ChannelMode::Room);
-            assert_eq!(code, room);
+            assert_eq!(parse(&room).unwrap(), room);
 
-            let p2p = generate(ChannelMode::P2p);
-            assert!(p2p.starts_with("P2-"), "{p2p}");
-            let (mode, _) = parse(&p2p).unwrap();
-            assert_eq!(mode, ChannelMode::P2p);
+            let capped = generate(Some(5));
+            assert!(capped.starts_with("RM-"), "{capped}");
+
+            let private = generate(Some(PRIVATE_CAPACITY));
+            assert!(private.starts_with("P2-"), "{private}");
+            assert_eq!(parse(&private).unwrap(), private);
         }
     }
 
@@ -125,22 +128,20 @@ mod tests {
     fn codes_are_collision_resistant_enough() {
         let mut seen = std::collections::HashSet::new();
         for _ in 0..10_000 {
-            assert!(seen.insert(generate(ChannelMode::Room)));
+            assert!(seen.insert(generate(None)));
         }
     }
 
     #[test]
     fn parse_normalizes_case_and_whitespace() {
-        let (mode, code) = parse("  rm-abcd-234 ").unwrap();
-        assert_eq!(mode, ChannelMode::Room);
+        let code = parse("  rm-abcd-234 ").unwrap();
         assert_eq!(code, "RM-ABCD-234");
 
-        let (mode, code) = parse("p2-zzzz-999").unwrap();
-        assert_eq!(mode, ChannelMode::P2p);
+        let code = parse("p2-zzzz-999").unwrap();
         assert_eq!(code, "P2-ZZZZ-999");
 
         // interior spaces are stripped
-        let (_, code) = parse("RM- ABCD-234").unwrap();
+        let code = parse("RM- ABCD-234").unwrap();
         assert_eq!(code, "RM-ABCD-234");
     }
 

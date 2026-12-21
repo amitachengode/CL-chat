@@ -9,7 +9,7 @@ impl Actor {
             self.emit(NetEvent::JoinFailed(JoinError::AlreadyInChannel));
             return;
         }
-        let (mode, normalized) = match code::parse(raw_code) {
+        let normalized = match code::parse(raw_code) {
             Ok(v) => v,
             Err(_) => {
                 self.emit(NetEvent::JoinFailed(JoinError::InvalidCode));
@@ -20,7 +20,7 @@ impl Actor {
         // Fast path: fresh announcement already cached.
         if let Some((seen, ann)) = self.seen_announcements.get(&hash) {
             if seen.elapsed() < ANNOUNCE_TTL {
-                let req = transport::make_handshake_req(mode, &normalized, &self.nickname);
+                let req = transport::make_handshake_req(&normalized, &self.nickname);
                 tasks::spawn_client_connect(
                     ann.addr,
                     req,
@@ -30,7 +30,7 @@ impl Actor {
                 return;
             }
         }
-        let req = transport::make_handshake_req(mode, &normalized, &self.nickname);
+        let req = transport::make_handshake_req(&normalized, &self.nickname);
         let (reply, rx) = oneshot::channel();
         self.pending_joins.push(PendingJoin {
             code_hash: hash,
@@ -45,14 +45,14 @@ impl Actor {
             self.emit(NetEvent::JoinFailed(JoinError::AlreadyInChannel));
             return;
         }
-        let (mode, normalized) = match code::parse(raw_code) {
+        let normalized = match code::parse(raw_code) {
             Ok(v) => v,
             Err(_) => {
                 self.emit(NetEvent::JoinFailed(JoinError::InvalidCode));
                 return;
             }
         };
-        let req = transport::make_handshake_req(mode, &normalized, &self.nickname);
+        let req = transport::make_handshake_req(&normalized, &self.nickname);
         tasks::spawn_client_connect(addr, req, self.inbound_tx.clone(), self.cfg.clone());
     }
 
@@ -105,7 +105,7 @@ impl Actor {
                     reader,
                 });
                 self.emit(NetEvent::Joined {
-                    mode: ack.mode,
+                    max_capacity: ack.max_capacity,
                     code: ack.code,
                     member_id: ack.member_id,
                     members: ack.members,

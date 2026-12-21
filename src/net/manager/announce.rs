@@ -32,7 +32,7 @@ impl Actor {
             .map(|ch| Announcement {
                 channel_id: ch.id,
                 code_hash: ch.code_hash.clone(),
-                mode: ch.mode,
+                max_capacity: ch.max_capacity,
                 addr: SocketAddr::new(self.announce_ip, ch.tcp_port),
                 member_count: ch.members.len() as u32,
                 ts: now_ts(),
