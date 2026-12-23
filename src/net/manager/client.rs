@@ -17,6 +17,12 @@ impl Actor {
             }
         };
         let hash = code::hash(&normalized);
+        // A join for this code is already waiting on discovery — don't
+        // stack a second one (would produce duplicate connect attempts).
+        if self.pending_joins.iter().any(|p| p.code_hash == hash) {
+            debug!(%normalized, "join already pending — ignoring duplicate");
+            return;
+        }
         // Fast path: fresh announcement already cached. The embedded ts must
         // be fresh too — a crashed host's registry file lingers for its TTL
         // but its ts is frozen, so it can't send joiners to a dead address.
@@ -30,6 +36,7 @@ impl Actor {
                     req,
                     self.inbound_tx.clone(),
                     self.cfg.clone(),
+                    self.client_gen,
                 );
                 return;
             }
@@ -41,7 +48,13 @@ impl Actor {
             created: Instant::now(),
             reply,
         });
-        tasks::spawn_join_waiter(rx, req, self.inbound_tx.clone(), self.cfg.clone());
+        tasks::spawn_join_waiter(
+            rx,
+            req,
+            self.inbound_tx.clone(),
+            self.cfg.clone(),
+            self.client_gen,
+        );
     }
 
     pub(super) fn join_at(&mut self, raw_code: &str, addr: SocketAddr) {
@@ -57,7 +70,13 @@ impl Actor {
             }
         };
         let req = transport::make_handshake_req(&normalized, &self.nickname);
-        tasks::spawn_client_connect(addr, req, self.inbound_tx.clone(), self.cfg.clone());
+        tasks::spawn_client_connect(
+            addr,
+            req,
+            self.inbound_tx.clone(),
+            self.cfg.clone(),
+            self.client_gen,
+        );
     }
 
     pub(super) fn send_chat(&mut self, text: &str) {
@@ -224,6 +243,7 @@ impl Actor {
                     req,
                     self.inbound_tx.clone(),
                     self.cfg.clone(),
+                    self.client_gen,
                 );
                 // Keep `orphan` until the self-join handshake completes;
                 // mark it as an auto-join so failures retry silently.
@@ -247,8 +267,28 @@ impl Actor {
     }
 
     pub(super) async fn on_client_handshake(&mut self, result: ClientHsResult) {
+        // Drop results from connect attempts that were superseded while in
+        // flight (user joined/left/cancelled meanwhile). Without this a
+        // slow handshake could resurrect a connection the user moved on
+        // from — or kill the newer connection via cleanup_client.
+        let gen = match &result {
+            ClientHsResult::Accepted { gen, .. } | ClientHsResult::Failed { gen, .. } => *gen,
+        };
+        if gen != self.client_gen {
+            debug!(
+                gen,
+                current = self.client_gen,
+                "dropping superseded handshake result"
+            );
+            return;
+        }
         match result {
-            ClientHsResult::Accepted { read, write, ack } => {
+            ClientHsResult::Accepted {
+                gen: _,
+                read,
+                write,
+                ack,
+            } => {
                 self.cleanup_client();
                 let (out_tx, out_rx) = mpsc::channel::<Envelope>(self.cfg.conn_queue);
                 let reader = tokio::spawn(tasks::client_reader(read, self.inbound_tx.clone()));
@@ -274,7 +314,7 @@ impl Actor {
                     members: ack.members,
                 });
             }
-            ClientHsResult::Failed(e) => {
+            ClientHsResult::Failed { error: e, .. } => {
                 // Auto-initiated orphan joins fail silently — the orphan
                 // scheduler retries; the user only sees Reconnecting.
                 if self.orphan.as_ref().is_some_and(|o| o.auto_join) {

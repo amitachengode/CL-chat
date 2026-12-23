@@ -136,22 +136,32 @@ pub(super) async fn writer_task(mut write: OwnedWriteHalf, mut rx: mpsc::Receive
 }
 
 /// Spawn a client connect+handshake and report the result to the actor.
+/// `gen` tags the attempt so the actor can drop results that were
+/// superseded while the connect was in flight.
 pub(super) fn spawn_client_connect(
     addr: SocketAddr,
     req: HandshakeReq,
     inbound: mpsc::Sender<Inbound>,
     cfg: NetConfig,
+    gen: u64,
 ) {
     tokio::spawn(async move {
         let hs = transport::client_handshake(addr, req, cfg.connect_timeout, cfg.io_timeout).await;
         let result = match hs {
-            transport::ClientHandshake::Accepted { read, write, ack } => {
-                ClientHsResult::Accepted { read, write, ack }
-            }
-            transport::ClientHandshake::Rejected(r) => {
-                ClientHsResult::Failed(JoinError::Rejected(r))
-            }
-            transport::ClientHandshake::Failed(e) => ClientHsResult::Failed(JoinError::Io(e)),
+            transport::ClientHandshake::Accepted { read, write, ack } => ClientHsResult::Accepted {
+                gen,
+                read,
+                write,
+                ack,
+            },
+            transport::ClientHandshake::Rejected(r) => ClientHsResult::Failed {
+                gen,
+                error: JoinError::Rejected(r),
+            },
+            transport::ClientHandshake::Failed(e) => ClientHsResult::Failed {
+                gen,
+                error: JoinError::Io(e),
+            },
         };
         let _ = inbound.send(Inbound::ClientHandshake(result)).await;
     });
@@ -163,20 +173,25 @@ pub(super) fn spawn_join_waiter(
     req: HandshakeReq,
     inbound: mpsc::Sender<Inbound>,
     cfg: NetConfig,
+    gen: u64,
 ) {
     tokio::spawn(async move {
         match rx.await {
-            Ok(Ok(addr)) => spawn_client_connect(addr, req, inbound, cfg),
+            Ok(Ok(addr)) => spawn_client_connect(addr, req, inbound, cfg, gen),
             Ok(Err(e)) => {
                 let _ = inbound
-                    .send(Inbound::ClientHandshake(ClientHsResult::Failed(e)))
+                    .send(Inbound::ClientHandshake(ClientHsResult::Failed {
+                        gen,
+                        error: e,
+                    }))
                     .await;
             }
             Err(_) => {
                 let _ = inbound
-                    .send(Inbound::ClientHandshake(ClientHsResult::Failed(
-                        JoinError::Io("discovery waiter dropped".into()),
-                    )))
+                    .send(Inbound::ClientHandshake(ClientHsResult::Failed {
+                        gen,
+                        error: JoinError::Io("discovery waiter dropped".into()),
+                    }))
                     .await;
             }
         }

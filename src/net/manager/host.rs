@@ -159,7 +159,6 @@ impl Actor {
                         member_id,
                         Member {
                             info: info.clone(),
-                            join_nick: sanitize_nickname(&req.nickname),
                             out: out_tx.clone(),
                             last_seen: Instant::now(),
                             reader,
@@ -261,27 +260,59 @@ impl Actor {
                     .await;
             }
             Envelope::Chat(mut msg) => {
-                // The connection's member id is authoritative; text and
-                // nickname are re-truncated server-side (clients can't be
-                // trusted — an uncapped nickname would be stored per-line
-                // by every peer).
+                // The connection's member id and roster nickname are
+                // authoritative — clients can't be trusted to name
+                // themselves (impersonation + uncapped-length defense).
                 msg.member_id = member_id;
-                msg.nickname = msg.nickname.chars().take(MAX_NICKNAME).collect();
+                msg.nickname = self
+                    .channels
+                    .get(&channel_id)
+                    .and_then(|ch| ch.members.get(&member_id))
+                    .map(|m| m.info.nickname.clone())
+                    .unwrap_or_else(|| sanitize_nickname(&msg.nickname));
                 msg.text = msg.text.chars().take(MAX_CHAT_TEXT).collect();
                 if self.chat_rate_limited(channel_id, member_id) {
                     return;
                 }
-                // Rewrite the join-time nickname to the deduplicated display
-                // name so roster and messages agree; post-/nick names pass
-                // through untouched.
-                if let Some(ch) = self.channels.get_mut(&channel_id) {
-                    if let Some(m) = ch.members.get_mut(&member_id) {
-                        if msg.nickname == m.join_nick {
-                            msg.nickname = m.info.nickname.clone();
-                        }
-                    }
+                if let Some(ch) = self.channels.get(&channel_id) {
                     broadcast(ch, &Envelope::Chat(msg));
                 }
+            }
+            Envelope::SetNick { nickname } => {
+                // Nick changes are member-originated broadcasts — same
+                // flood budget as chat.
+                if self.chat_rate_limited(channel_id, member_id) {
+                    return;
+                }
+                let Some(ch) = self.channels.get_mut(&channel_id) else {
+                    return;
+                };
+                let base = sanitize_nickname(&nickname);
+                // Dedup against everyone *except* ourselves.
+                let display = channel::unique_nickname(
+                    &base,
+                    ch.members
+                        .values()
+                        .filter(|o| o.info.id != member_id)
+                        .map(|o| o.info.nickname.as_str()),
+                );
+                let Some(m) = ch.members.get_mut(&member_id) else {
+                    return;
+                };
+                if display == m.info.nickname {
+                    return; // no-op rename
+                }
+                m.info.nickname = display.clone();
+                let sys = SystemMessage {
+                    kind: SystemKind::Nick,
+                    member: Some(MemberInfo {
+                        id: member_id,
+                        nickname: display.clone(),
+                    }),
+                    text: format!("{display} is the new name"),
+                    ts: now_ts(),
+                };
+                broadcast(ch, &Envelope::System(sys));
             }
             _ => {}
         }

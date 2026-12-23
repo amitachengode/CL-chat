@@ -84,6 +84,7 @@ impl Actor {
                             req,
                             self.inbound_tx.clone(),
                             self.cfg.clone(),
+                            self.client_gen,
                         );
                     }
                     Err(e) => {

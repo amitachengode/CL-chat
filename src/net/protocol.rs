@@ -11,7 +11,9 @@ use uuid::Uuid;
 /// v2: unified room model — `mode` removed, `max_capacity` added to
 /// `HandshakeAck` and discovery announcements.
 /// v3: `is_echo` added to `HandshakeAck`; announcements gained `kind`/`echo`.
-pub const PROTOCOL_VERSION: u16 = 3;
+/// v4: `SetNick` envelope + `SystemKind::Nick` — nicknames are now
+/// server-authoritative (chat `nickname` fields are rewritten by the host).
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// A connected member as seen by peers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +87,8 @@ pub enum SystemKind {
     Leave,
     /// A member was evicted after missing heartbeats.
     Timeout,
+    /// A member changed their display nickname.
+    Nick,
     /// Informational notice.
     Info,
 }
@@ -108,6 +112,12 @@ pub enum Envelope {
     Heartbeat(Heartbeat),
     Leave,
     Chat(ChatMessage),
+    /// Request a display-nickname change. The host sanitizes, deduplicates,
+    /// and broadcasts the result as `SystemKind::Nick` — the nickname field
+    /// inside `ChatMessage` is display-only and always rewritten by the host.
+    SetNick {
+        nickname: String,
+    },
     System(SystemMessage),
 }
 
@@ -163,6 +173,18 @@ mod tests {
                 nickname: "amit".into(),
                 text: "hello lan".into(),
                 ts: 1_700_000_001,
+            }),
+            Envelope::SetNick {
+                nickname: "amita".into(),
+            },
+            Envelope::System(SystemMessage {
+                kind: SystemKind::Nick,
+                member: Some(MemberInfo {
+                    id: Uuid::new_v4(),
+                    nickname: "amita".into(),
+                }),
+                text: "amita is the new name".into(),
+                ts: 1_700_000_002,
             }),
             Envelope::System(SystemMessage {
                 kind: SystemKind::Join,

@@ -260,10 +260,6 @@ struct Channel {
 
 struct Member {
     info: MemberInfo,
-    /// The nickname the member joined with (pre-dedup). Chat frames carrying
-    /// exactly this name are rewritten to `info.nickname` so display-name
-    /// dedup suffixes stay consistent; post-`/nick` names pass through.
-    join_nick: String,
     out: mpsc::Sender<Envelope>,
     last_seen: Instant,
     reader: JoinHandle<()>,
@@ -366,11 +362,16 @@ enum Inbound {
 
 enum ClientHsResult {
     Accepted {
+        /// Generation of the connect attempt — stale results are dropped.
+        gen: u64,
         read: OwnedReadHalf,
         write: OwnedWriteHalf,
         ack: HandshakeAck,
     },
-    Failed(JoinError),
+    Failed {
+        gen: u64,
+        error: JoinError,
+    },
 }
 
 struct Actor {
@@ -401,6 +402,11 @@ struct Actor {
     /// Re-probe retries left after an echo join attempt fails (stale beacon
     /// pointed at a dead listener). Zero for non-echo joins.
     echo_join_retries: u8,
+    /// Connect-attempt generation. Bumped whenever pending work is
+    /// superseded (new join/create/leave/cancel) so handshake results from
+    /// before the bump are dropped instead of resurrecting a connection
+    /// the user already moved on from.
+    client_gen: u64,
     last_beat: Instant,
 }
 
@@ -466,6 +472,7 @@ impl Actor {
             orphan: None,
             echo_probe: None,
             echo_join_retries: 0,
+            client_gen: 0,
             last_beat: Instant::now(),
         }
     }
@@ -539,12 +546,18 @@ impl Actor {
                 self.orphan = None;
                 self.echo_probe = None;
                 self.echo_join_retries = 0;
+                // Invalidate connect attempts already in flight — without
+                // this a slow handshake can complete *after* the user left
+                // and silently rejoin the channel.
+                self.client_gen = self.client_gen.wrapping_add(1);
             }
             NetCommand::CancelJoin => {
                 self.cancel_pending_joins();
-                // Esc also aborts an in-flight Echo Chamber probe.
+                // Esc also aborts an in-flight Echo Chamber probe and any
+                // connect that discovery already resolved.
                 self.echo_probe = None;
                 self.echo_join_retries = 0;
+                self.client_gen = self.client_gen.wrapping_add(1);
             }
             _ => {}
         }
@@ -574,6 +587,7 @@ impl Actor {
                             req,
                             self.inbound_tx.clone(),
                             self.cfg.clone(),
+                            self.client_gen,
                         );
                     }
                     Err(e) => {
@@ -600,7 +614,12 @@ impl Actor {
             }
             NetCommand::SendChat { text } => self.send_chat(&text),
             NetCommand::SetNickname { nickname } => {
-                self.nickname = nickname;
+                self.nickname = nickname.clone();
+                // Propagate to peers: the host sanitizes/dedups and
+                // broadcasts the authoritative name to the whole roster.
+                if let Some(client) = &self.client {
+                    let _ = client.out.try_send(Envelope::SetNick { nickname });
+                }
             }
             NetCommand::LeaveChannel => {
                 self.leave_channel();
@@ -819,6 +838,15 @@ fn apply_system_member(members: &mut Vec<MemberInfo>, sys: &SystemMessage) -> bo
             let before = members.len();
             members.retain(|m| m.id != member.id);
             members.len() != before
+        }
+        SystemKind::Nick => {
+            if let Some(m) = members.iter_mut().find(|m| m.id == member.id) {
+                if m.nickname != member.nickname {
+                    m.nickname = member.nickname.clone();
+                    return true;
+                }
+            }
+            false
         }
         SystemKind::Info => false,
     }

@@ -650,3 +650,51 @@ async fn echo_chamber_lifecycle() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn nick_change_propagates_to_roster() {
+    let host_disco = free_port();
+    let joiner_disco = free_port();
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path();
+
+    let mut host = Node::spawn(fast_net(host_disco, joiner_disco, local), "alice").await;
+    let mut joiner = Node::spawn(fast_net(joiner_disco, joiner_disco, local), "bob").await;
+
+    select_menu(&mut host.app, 0);
+    let (code, _, _) = host.wait_created().await;
+    host.wait_joined().await;
+    host.drain();
+
+    select_menu(&mut joiner.app, 4);
+    type_str(&mut joiner.app, &code);
+    press(&mut joiner.app, KeyCode::Enter);
+    assert_eq!(joiner.wait_joined().await, 2);
+    host.drain();
+    joiner.drain();
+
+    // bob renames himself; the host roster must learn the new name.
+    type_str(&mut joiner.app, "/nick bobby");
+    press(&mut joiner.app, KeyCode::Enter);
+    host.wait_for(Duration::from_secs(5), |ev| match ev {
+        NetEvent::MembersChanged { members } => {
+            members.iter().any(|m| m.nickname == "bobby").then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    host.drain();
+    joiner.drain();
+
+    // Chat frames now carry the server-authoritative new name.
+    type_str(&mut joiner.app, "new name check");
+    press(&mut joiner.app, KeyCode::Enter);
+    host.wait_for(Duration::from_secs(4), |ev| match ev {
+        NetEvent::Chat { nickname, text, .. } if text == "new name check" => {
+            assert_eq!(nickname, "bobby", "authoritative nick");
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+}
