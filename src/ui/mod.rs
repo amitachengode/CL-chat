@@ -225,14 +225,74 @@ fn status_line(text: &str) -> Line<'static> {
     Line::from(Span::styled(format!(" {text}"), Style::default().fg(color)))
 }
 
+/// One visual row of the chat input bar.
+pub(crate) struct InputRow {
+    pub text: String,
+    /// Byte range in `app.chat.input` this row displays.
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+/// Max rows the input bar may occupy before it scrolls.
+pub(crate) const MAX_INPUT_LINES: usize = 6;
+
+/// Wrap the chat input into display rows: one wrapped row per `'\n'`
+/// segment, word-wrapped to `inner_w` columns (excluding the `"> "` gutter).
+pub(crate) fn input_rows(app: &App, inner_w: usize) -> Vec<InputRow> {
+    let input = &app.chat.input;
+    let mut rows = Vec::new();
+    let mut seg_start = 0usize;
+    for seg in input.split('\n') {
+        for (text, lo, hi) in wrap_text_tracked(seg, inner_w.max(1)) {
+            rows.push(InputRow {
+                text,
+                byte_start: seg_start + lo,
+                byte_end: seg_start + hi,
+            });
+        }
+        seg_start += seg.len() + 1; // +1 for the '\n' itself
+    }
+    if rows.is_empty() {
+        rows.push(InputRow {
+            text: String::new(),
+            byte_start: 0,
+            byte_end: 0,
+        });
+    }
+    rows
+}
+
+/// Locate the cursor: `(row_index, byte_offset_within_row)`.
+fn cursor_offset(rows: &[InputRow], cursor: usize) -> (usize, usize) {
+    let mut idx = 0;
+    for (i, r) in rows.iter().enumerate() {
+        if r.byte_start <= cursor {
+            idx = i;
+        } else {
+            break;
+        }
+    }
+    let r = &rows[idx];
+    // Clamp into the row — the cursor can sit in a gap (space/'\n') after
+    // the row's last word, which displays as the row's end.
+    let off = cursor
+        .saturating_sub(r.byte_start)
+        .min(r.byte_end.saturating_sub(r.byte_start));
+    (idx, off)
+}
+
 fn draw_chat(frame: &mut Frame, app: &mut App) {
     let root = frame.area();
+    // Input bar height depends on wrapped row count — compute it before the
+    // vertical split so the chat body shrinks to fit.
+    let inner_w = root.width.saturating_sub(2).max(1) as usize;
+    let input_h = input_rows(app, inner_w).len().clamp(1, MAX_INPUT_LINES) as u16;
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // status bar
-            Constraint::Min(3),    // body
-            Constraint::Length(1), // input bar
+            Constraint::Length(1),       // status bar
+            Constraint::Min(3),          // body
+            Constraint::Length(input_h), // input bar
         ])
         .split(root);
 
@@ -457,8 +517,10 @@ fn render_chat_card(l: &ChatLine, p: &LinePlan, width: usize) -> Vec<Line<'stati
         gutter(),
         Span::styled(format!("[{name}]"), Style::default().fg(name_color).bg(bg)),
     ]);
-    for part in wrap_text(&l.text, body_wrap) {
-        rows.push(vec![gutter(), Span::styled(part, Style::default().bg(bg))]);
+    for seg in l.text.split('\n') {
+        for part in wrap_text(seg, body_wrap) {
+            rows.push(vec![gutter(), Span::styled(part, Style::default().bg(bg))]);
+        }
     }
     rows.push(vec![
         gutter(),
@@ -541,33 +603,56 @@ fn spans_width(spans: &[Span<'static>]) -> usize {
 
 /// Word-wrap `text` to `width` display columns; hard-splits overlong words.
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    wrap_text_tracked(text, width)
+        .into_iter()
+        .map(|(row, _, _)| row)
+        .collect()
+}
+
+/// [`wrap_text`] plus the byte range of `text` each row was built from —
+/// used to place the input cursor on the correct wrapped row.
+fn wrap_text_tracked(text: &str, width: usize) -> Vec<(String, usize, usize)> {
     if width == 0 {
-        return vec![text.to_string()];
+        return vec![(text.to_string(), 0, text.len())];
     }
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
     let mut cur = String::new();
+    let mut cur_lo = 0usize;
+    let mut cur_hi = 0usize;
     let mut cur_w = 0usize;
+    let mut pos = 0usize;
     for word in text.split(' ') {
         let ww = UnicodeWidthStr::width(word);
+        let wlo = pos;
+        pos += word.len() + 1; // account for the separating space
+        let whi = wlo + word.len();
         if cur_w == 0 {
             // start new line with this word (may itself be too long)
             if ww <= width {
                 cur.push_str(word);
+                cur_lo = wlo;
+                cur_hi = whi;
                 cur_w = ww;
             } else {
                 // hard-split the long word by display width
                 let mut part = String::new();
+                let mut plo = wlo;
+                let mut phi = wlo;
                 let mut pw = 0usize;
-                for ch in word.chars() {
+                for (ci, ch) in word.char_indices() {
                     let cw = UnicodeWidthStr::width(ch.to_string().as_str());
                     if pw + cw > width && !part.is_empty() {
-                        out.push(std::mem::take(&mut part));
+                        out.push((std::mem::take(&mut part), plo, phi));
+                        plo = phi;
                         pw = 0;
                     }
                     part.push(ch);
+                    phi = wlo + ci + ch.len_utf8();
                     pw += cw;
                 }
                 cur = part;
+                cur_lo = plo;
+                cur_hi = phi;
                 cur_w = pw;
             }
             continue;
@@ -575,29 +660,36 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
         if cur_w + 1 + ww <= width {
             cur.push(' ');
             cur.push_str(word);
+            cur_hi = whi;
             cur_w += 1 + ww;
         } else {
-            out.push(std::mem::take(&mut cur));
+            out.push((std::mem::take(&mut cur), cur_lo, cur_hi));
             cur_w = 0;
             // reprocess this word on the fresh line
             if ww <= width {
                 cur.push_str(word);
+                cur_lo = wlo;
+                cur_hi = whi;
                 cur_w = ww;
             } else {
-                for ch in word.chars() {
+                for (ci, ch) in word.char_indices() {
                     let cw = UnicodeWidthStr::width(ch.to_string().as_str());
                     if cur_w + cw > width && !cur.is_empty() {
-                        out.push(std::mem::take(&mut cur));
+                        out.push((std::mem::take(&mut cur), cur_lo, cur_hi));
                         cur_w = 0;
                     }
+                    if cur.is_empty() {
+                        cur_lo = wlo + ci;
+                    }
                     cur.push(ch);
+                    cur_hi = wlo + ci + ch.len_utf8();
                     cur_w += cw;
                 }
             }
         }
     }
     if !cur.is_empty() || out.is_empty() {
-        out.push(cur);
+        out.push((cur, cur_lo, cur_hi));
     }
     out
 }
@@ -608,21 +700,40 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         ""
     };
-    // Render input with the cursor at its byte position.
-    let cursor = app.chat.cursor.min(app.chat.input.len());
-    let (before, after) = app.chat.input.split_at(cursor);
-    let line = Line::from(vec![
-        Span::styled("> ", Style::default().fg(Color::Cyan)),
-        Span::raw(before.to_string()),
-        Span::styled("█", Style::default().fg(Color::White)),
-        Span::raw(after.to_string()),
-    ]);
+    let inner_w = area.width.saturating_sub(2).max(1) as usize;
+    let rows = input_rows(app, inner_w);
+    let cap = (MAX_INPUT_LINES as u16).min(area.height.max(1)).max(1) as usize;
+    let (cur_row, cur_off) = cursor_offset(&rows, app.chat.cursor);
+    // Keep the cursor row visible when the input exceeds the bar height.
+    let scroll = if rows.len() > cap {
+        cur_row.saturating_sub(cap - 1).min(rows.len() - cap)
+    } else {
+        0
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, r) in rows.iter().skip(scroll).take(cap).enumerate() {
+        let gi = scroll + i;
+        let mut spans = vec![Span::styled(
+            if gi == 0 { "> " } else { "  " },
+            Style::default().fg(Color::Cyan),
+        )];
+        if gi == cur_row {
+            // Insert the block cursor at the byte offset within the row.
+            let (before, after) = r.text.split_at(cur_off.min(r.text.len()));
+            spans.push(Span::raw(before.to_string()));
+            spans.push(Span::styled("█", Style::default().fg(Color::White)));
+            spans.push(Span::raw(after.to_string()));
+        } else {
+            spans.push(Span::raw(r.text.clone()));
+        }
+        lines.push(Line::from(spans));
+    }
     frame.render_widget(
-        Paragraph::new(line).style(Style::default().bg(Color::Black)),
+        Paragraph::new(Text::from(lines)).style(Style::default().bg(Color::Black)),
         area,
     );
     if !hint.is_empty() {
-        // Right-aligned hint on the same row.
+        // Right-aligned hint on the first row.
         let w = hint.len() as u16 + 2;
         let hint_area = Rect {
             x: area.x + area.width.saturating_sub(w),
@@ -649,6 +760,7 @@ fn fmt_ts(ts: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
 
     #[test]
     fn render_rows_wraps_within_prefix_width() {
@@ -741,5 +853,43 @@ mod tests {
             // gutter lands on the same column for every row
             assert_eq!(r.spans[1].content.as_ref(), "▎ ");
         }
+    }
+
+    #[test]
+    fn chat_card_splits_multiline_text() {
+        // "one\ntwo" → header + 2 body rows + footer = 4 rows.
+        let rows = render_chat_card(&chat_line("one\ntwo"), &chat_plan(false), 40);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1].spans[1].content.as_ref(), "one");
+        assert_eq!(rows[2].spans[1].content.as_ref(), "two");
+    }
+
+    #[test]
+    fn input_rows_wrap_and_track_bytes() {
+        let mut a = App::new(mpsc::channel(1).0);
+        a.chat.input = "aaa bbb\nccc".into();
+        a.chat.cursor = a.chat.input.len();
+        // inner_w = 7 → "aaa bbb" is 7 cols (fits), "ccc" on its own segment.
+        let rows = input_rows(&a, 7);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "aaa bbb");
+        assert_eq!(rows[1].text, "ccc");
+        // Byte ranges are global offsets into the input.
+        assert_eq!(rows[1].byte_start, 8);
+        // Cursor at end → last row, offset 3.
+        let (ri, off) = cursor_offset(&rows, a.chat.cursor);
+        assert_eq!((ri, off), (1, 3));
+        // Cursor on the '\n' (byte 7) clamps to end of row 0.
+        let (ri, off) = cursor_offset(&rows, 7);
+        assert_eq!((ri, off), (0, 7));
+    }
+
+    #[test]
+    fn input_rows_empty_input_has_one_row() {
+        let a = App::new(mpsc::channel(1).0);
+        let rows = input_rows(&a, 10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "");
+        assert_eq!(cursor_offset(&rows, 0), (0, 0));
     }
 }

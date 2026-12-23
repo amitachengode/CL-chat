@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Connect-generation counter: handshake results from connect attempts that
   were superseded mid-flight (join/create/leave/cancel) are dropped, fixing
   a race where a slow connect could silently rejoin a channel after `/leave`.
+- Multi-line chat input: Shift+Enter (or Alt+Enter / Ctrl+J) inserts a
+  newline instead of submitting. The input bar word-wraps and grows up to 6
+  rows (scrolling to keep the cursor visible), and multi-line messages keep
+  their line breaks end-to-end — message cards render one body row per line.
+- Mouse-wheel scrolling now works: the app enables crossterm mouse capture
+  (and keyboard-enhancement disambiguation so Shift+Enter reports its
+  modifier on supporting terminals). PageUp/PageDown/arrow keys still
+  scroll; `/help` documents both.
 
 ### Fixed
 

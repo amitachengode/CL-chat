@@ -145,6 +145,14 @@ pub fn sanitize(text: &str) -> String {
         .collect()
 }
 
+/// Like [`sanitize`] but preserves `'\n'` — used for chat message bodies so
+/// multi-line messages keep their line breaks.
+pub fn sanitize_multiline(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+        .collect()
+}
+
 /// Parsed slash command (pure — unit tested).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
@@ -494,7 +502,23 @@ impl App {
 
     fn key_chat(&mut self, key: KeyEvent) {
         match key.code {
+            // Shift+Enter / Alt+Enter insert a newline; plain Enter submits.
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                if self.chat.input.len() < MAX_INPUT {
+                    self.chat.insert_char('\n');
+                }
+            }
             KeyCode::Enter => self.submit_chat_input(),
+            // Ctrl+J is the line-feed character in most terminals.
+            KeyCode::Char('j') if ctrl(key) => {
+                if self.chat.input.len() < MAX_INPUT {
+                    self.chat.insert_char('\n');
+                }
+            }
             KeyCode::Char(c) if !ctrl(key) && !c.is_control() => {
                 if self.chat.input.len() < MAX_INPUT {
                     self.chat.insert_char(c);
@@ -635,6 +659,7 @@ impl App {
                     "/align — cycle layout (auto/split/stream)",
                     "/ignore <name> — hide a peer's messages",
                     "/unignore <name> — show them again",
+                    "pgup/pgdn/wheel — scroll · shift+enter — new line",
                     "/help — this help",
                     "/quit — exit clchat",
                 ] {
@@ -942,7 +967,7 @@ impl App {
         let line = ChatLine {
             kind: LineKind::Chat,
             ts,
-            text: sanitize(&text),
+            text: sanitize_multiline(&text),
             sender: Some(sanitize(&sender)),
             sender_id: Some(sender_id),
             is_self,
@@ -1405,5 +1430,40 @@ mod tests {
         a.handle_key(key(KeyCode::Enter));
         a.handle_net_event(spam());
         assert!(a.chat.lines.iter().any(|l| l.text == "spam"));
+    }
+
+    #[test]
+    fn shift_enter_inserts_newline_plain_enter_submits() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut a = App::new(tx);
+        a.state = AppState::Chat;
+        type_str(&mut a, "line one");
+        a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(a.chat.input, "line one\n");
+        type_str(&mut a, "line two");
+        // Plain Enter submits and clears the input.
+        a.handle_key(key(KeyCode::Enter));
+        assert!(a.chat.input.is_empty());
+        // The multi-line text was sent as one chat message.
+        match rx.try_recv() {
+            Ok(NetCommand::SendChat { text }) => assert_eq!(text, "line one\nline two"),
+            other => panic!("expected SendChat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ctrl_j_inserts_newline() {
+        let mut a = app();
+        a.state = AppState::Chat;
+        type_str(&mut a, "a");
+        a.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        type_str(&mut a, "b");
+        assert_eq!(a.chat.input, "a\nb");
+    }
+
+    #[test]
+    fn sanitize_multiline_preserves_newlines() {
+        assert_eq!(sanitize_multiline("a\nb\x07c"), "a\nb c");
+        assert_eq!(sanitize("a\nb"), "a b");
     }
 }
