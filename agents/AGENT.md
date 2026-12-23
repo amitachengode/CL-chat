@@ -28,6 +28,13 @@ Run the TUI with `cargo run`. See `README.md` for multi-terminal test instructio
 - **When `active_peers == 0`** (after the grace period on abrupt disconnects),
   the channel must be destroyed completely: listener shut down, UDP announcements
   stopped, channel state purged. No stale resurrection.
+- **Cross-platform by default.** clchat targets Windows, macOS, and Linux.
+  Never use Unix-only APIs (`std::os::unix`, `termios`, `libc`, `signal`)
+  without a `#[cfg]` gate and a portable fallback; prefer `crossterm`,
+  `socket2`, `std::env::temp_dir`, and env-var-based paths over hardcoded
+  Unix locations (`$HOME`, `/tmp`, `XDG_*`). Keyboard/mouse handling must
+  degrade gracefully where the terminal lacks the feature (e.g. no mouse
+  reporting → keyboard scrolling must still work).
 
 ## Git Conventions
 

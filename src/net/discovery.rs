@@ -67,14 +67,20 @@ impl Default for DiscoveryConfig {
     }
 }
 
-/// Default per-user registry directory: `$XDG_RUNTIME_DIR/clchat` when
-/// available (tmpfs, cleared on reboot), else `~/.clchat`.
+/// Default per-user registry directory, cross-platform:
+/// `$CLCHAT_DISCOVERY_DIR` override → `$XDG_RUNTIME_DIR/clchat` (Linux tmpfs)
+/// → `%LOCALAPPDATA%\clchat` (Windows) → `~/.clchat` (macOS, *BSD) →
+/// `temp_dir()/clchat` as a last resort.
 pub fn default_local_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("CLCHAT_DISCOVERY_DIR") {
         return PathBuf::from(dir);
     }
     if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
         return PathBuf::from(rt).join("clchat");
+    }
+    // Only set on Windows — per-user roaming-safe app data.
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("clchat");
     }
     if let Ok(home) = std::env::var("HOME") {
         return PathBuf::from(home).join(".clchat");

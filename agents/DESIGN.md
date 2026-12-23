@@ -133,11 +133,18 @@ capacity cap, deterministic membership.
   (default port `47820`) with `channel_id`, `code_hash`, `max_capacity`, TCP
   `addr:port`, and `member_count`.
 - **Same-host fallback:** announcements are also written as owner-prefixed
-  JSON files to a shared local registry (`$XDG_RUNTIME_DIR/clchat`,
-  `~/.clchat`, or `CLCHAT_DISCOVERY_DIR`), so multiple clchat instances on one
+  JSON files to a shared local registry (`$XDG_RUNTIME_DIR/clchat` on Linux,
+  `%LOCALAPPDATA%\clchat` on Windows, `~/.clchat` elsewhere, or
+  `CLCHAT_DISCOVERY_DIR`), so multiple clchat instances on one
   machine discover each other when broadcast/multicast is filtered. Files
   carry timestamps, are refreshed every sweep, and are ignored/deleted when
   stale; each instance only manages its own files.
+- **Platform scope:** discovery and transport are **IPv4-only** (UDP
+  broadcast `255.255.255.255` + TCP on `0.0.0.0`). This covers typical LANs
+  on Windows/macOS/Linux, but not IPv6-only networks. Under **WSL2** the
+  VM's NAT means broadcast never reaches the Windows host or LAN — run
+  clchat on the Windows side or use the same-host registry within one WSL
+  instance.
 - The joiner types a code; the client normalizes it (trim, case-insensitive),
   hashes it, and passively listens for a matching announcement — **no manual IP
   entry**. On match it connects over framed TCP.
