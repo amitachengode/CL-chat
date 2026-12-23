@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   newline instead of submitting. The input bar word-wraps and grows up to 6
   rows (scrolling to keep the cursor visible), and multi-line messages keep
   their line breaks end-to-end — message cards render one body row per line.
+- `--new-window` / `--new-terminal` / `-n` flag: clchat re-execs itself
+  inside a fresh terminal emulator (konsole/gnome-terminal/alacritty/wezterm/
+  kitty/foot/xterm on Linux via `$TERMINAL` probing, Terminal.app on macOS,
+  `wt`/`cmd /c start` on Windows) and exits the launcher. Also activates
+  automatically when stdin isn't a TTY (desktop launchers). Falls back to
+  inline running when no emulator is available.
 - Mouse-wheel scrolling now works: the app enables crossterm mouse capture
   (and keyboard-enhancement disambiguation so Shift+Enter reports its
   modifier on supporting terminals). PageUp/PageDown/arrow keys still

@@ -19,6 +19,17 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 cargo run --release
 ```
 
+## Launching in a new terminal window
+
+`clchat --new-window` (aliases: `--new-terminal`, `-n`) re-launches itself
+inside a fresh terminal emulator and exits the current one — handy from
+desktop launchers or scripts. Platform detection: `$TERMINAL`, then
+konsole/gnome-terminal/alacritty/wezterm/kitty/foot/xterm/etc. on Linux,
+Terminal.app via AppleScript on macOS, `wt` or `cmd /c start` on Windows.
+If no emulator is found it simply runs in the current terminal. Launching
+without a controlling TTY (e.g. a `.desktop` entry) tries a new window
+automatically.
+
 ## Trying it with multiple terminals
 
 **Private chat (2 terminals):**

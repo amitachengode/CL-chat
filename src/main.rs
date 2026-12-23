@@ -72,9 +72,32 @@ enum UiMsg {
     Resize,
 }
 
+/// Args that ask clchat to re-launch itself inside a new terminal window.
+const NEW_WINDOW_FLAGS: [&str; 3] = ["--new-window", "--new-terminal", "-n"];
+
+/// Forwarded args with the launcher flags stripped (so the child doesn't
+/// recurse into another window).
+fn forwarded_args() -> Vec<String> {
+    std::env::args()
+        .skip(1)
+        .filter(|a| !NEW_WINDOW_FLAGS.contains(&a.as_str()))
+        .collect()
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     init_logging();
+
+    // `--new-window` (or a non-TTY launch, e.g. a desktop icon): re-exec
+    // inside a fresh terminal and let this process exit. Falls back to
+    // running in place when no terminal emulator is available.
+    let wants_window = std::env::args().any(|a| NEW_WINDOW_FLAGS.contains(&a.as_str()))
+        || !std::io::IsTerminal::is_terminal(&std::io::stdin());
+    if wants_window {
+        if let Ok(()) = launch_in_new_terminal() {
+            return Ok(());
+        }
+    }
 
     // Panic hook: restore the terminal before the default hook prints.
     let default_hook = std::panic::take_hook();
@@ -184,4 +207,126 @@ async fn main() -> io::Result<()> {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     Ok(())
+}
+
+/// Re-exec this binary inside a new terminal window. Returns `Err` when no
+/// suitable terminal emulator is installed so the caller can run inline.
+fn launch_in_new_terminal() -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let args = forwarded_args();
+    spawn_in_terminal(&exe, &args)
+}
+
+/// Unix/Linux/*BSD: probe well-known terminal emulators in order. `$TERMINAL`
+/// (set by many desktop environments) is tried first; each entry is
+/// `(program, argv-prefix)` where the prefix is the emulator's "run command"
+/// flag (`-e`, `--`, `start --`, or none for positional-command emulators).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn spawn_in_terminal(exe: &std::path::Path, args: &[String]) -> io::Result<()> {
+    use std::process::Command;
+
+    let mut candidates: Vec<(String, Vec<String>)> = Vec::new();
+    if let Ok(term) = std::env::var("TERMINAL") {
+        let mut it = term.split_whitespace();
+        if let Some(prog) = it.next() {
+            candidates.push((prog.to_string(), it.map(str::to_string).collect()));
+        }
+    }
+    for (prog, prefix) in [
+        ("gnome-terminal", vec!["--"]),
+        ("konsole", vec!["-e"]),
+        ("alacritty", vec!["-e"]),
+        ("wezterm", vec!["start", "--"]),
+        ("kitty", vec![]),
+        ("foot", vec![]),
+        ("xterm", vec!["-e"]),
+        ("tilix", vec!["-e"]),
+        ("terminator", vec!["-e"]),
+        ("lxterminal", vec!["-e"]),
+        ("x-terminal-emulator", vec!["-e"]),
+    ] {
+        candidates.push((
+            prog.to_string(),
+            prefix.iter().map(|s| s.to_string()).collect(),
+        ));
+    }
+
+    for (prog, prefix) in candidates {
+        let spawned = Command::new(&prog)
+            .args(&prefix)
+            .arg(exe)
+            .args(args)
+            // Detach stdio — the emulator owns the new window's tty.
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if spawned.is_ok() {
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no terminal emulator found",
+    ))
+}
+
+/// macOS: drive Terminal.app via AppleScript (`do script` opens a new window
+/// running the command in the user's default shell).
+#[cfg(target_os = "macos")]
+fn spawn_in_terminal(exe: &std::path::Path, args: &[String]) -> io::Result<()> {
+    use std::process::Command;
+
+    let mut cmdline = format!("\"{}\"", exe.display());
+    for a in args {
+        cmdline.push(' ');
+        cmdline.push_str(a);
+    }
+    // Escape for embedding inside an AppleScript double-quoted string.
+    let cmdline = cmdline.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "tell application \"Terminal\" to activate\n\
+         tell application \"Terminal\" to do script \"{cmdline}\""
+    );
+    Command::new("osascript")
+        .args(["-e", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
+/// Windows: prefer Windows Terminal (`wt`), fall back to `cmd /c start`.
+#[cfg(windows)]
+fn spawn_in_terminal(exe: &std::path::Path, args: &[String]) -> io::Result<()> {
+    use std::process::Command;
+
+    if Command::new("wt")
+        .arg("new-tab")
+        .arg(exe)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    // `start` treats its first quoted arg as a window title — supply one,
+    // then the quoted exe path, then the forwarded args (our own flags
+    // never contain spaces or quotes).
+    let mut line = format!("start \"clchat\" \"{}\"", exe.display());
+    for a in args {
+        line.push(' ');
+        line.push_str(a);
+    }
+    Command::new("cmd")
+        .args(["/C", &line])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
