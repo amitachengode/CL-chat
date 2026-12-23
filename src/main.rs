@@ -8,8 +8,8 @@ use std::io;
 use std::time::Duration;
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyboardEnhancementFlags, KeyModifiers, MouseEventKind, PopKeyboardEnhancementFlags,
+    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -123,9 +123,13 @@ async fn main() -> io::Result<()> {
                 }
             }
             Ok(Event::Mouse(m)) => {
+                // Some wheels/trackpads/terminal configs emit axis-swapped
+                // scroll events (vertical intent arrives as ScrollLeft /
+                // ScrollRight). The app has no horizontal scroll, so map
+                // horizontal codes onto the vertical axis too.
                 let delta = match m.kind {
-                    MouseEventKind::ScrollUp => Some(1),
-                    MouseEventKind::ScrollDown => Some(-1),
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft => Some(1),
+                    MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => Some(-1),
                     _ => None,
                 };
                 if let Some(d) = delta {
