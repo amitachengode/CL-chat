@@ -19,6 +19,7 @@ use super::channel;
 use super::code;
 use super::discovery::{
     self, AnnKind, Announcement, DiscoveryConfig, DiscoveryEvent, EchoMeta, EchoProbe,
+    ANNOUNCE_FRESH_SECS,
 };
 use super::protocol::{
     self, ChatMessage, Envelope, HandshakeAck, HandshakeReject, HandshakeReq, Heartbeat,
@@ -248,6 +249,10 @@ struct Channel {
     members: HashMap<Uuid, Member>,
     /// Becomes true on first member join; gates zero-member destruction.
     ever_established: bool,
+    /// When the channel was created — never-established channels are
+    /// destroyed after a grace period so a failed self-join can't leak a
+    /// listener + announcements forever.
+    created: Instant,
     /// Chat rate limit: max `rate_max` messages per `rate_window` per member.
     rate_max: usize,
     rate_window: Duration,
@@ -400,11 +405,6 @@ struct Actor {
 }
 
 const ANNOUNCE_TTL: Duration = Duration::from_secs(10);
-/// Max age of an announcement's embedded timestamp for it to count as a
-/// live host. Live hosts rewrite announcements every sweep (~0.5s) / UDP
-/// interval (~1.5s); a dead host's `ts` freezes, so this expires stale
-/// beacons in seconds instead of the full registry TTL.
-const ANNOUNCE_FRESH_SECS: u64 = 5;
 const MAX_CHAT_TEXT: usize = 4096;
 const MAX_NICKNAME: usize = 32;
 const PENDING_CONN_TTL: Duration = Duration::from_secs(15);
@@ -429,6 +429,9 @@ const ORPHAN_RETRY: Duration = Duration::from_secs(2);
 /// re-hosting themselves (covers the dead host holding rank 0).
 const ORPHAN_FALLBACK_DELAY: Duration = Duration::from_secs(5);
 const ORPHAN_MAX_ATTEMPTS: u32 = 30;
+/// A channel that never completed a handshake is destroyed after this long
+/// (covers create-then-self-join failure without racing the join window).
+const EMPTY_CHANNEL_GRACE: Duration = Duration::from_secs(10);
 
 impl Actor {
     #[allow(clippy::too_many_arguments)]
@@ -537,7 +540,12 @@ impl Actor {
                 self.echo_probe = None;
                 self.echo_join_retries = 0;
             }
-            NetCommand::CancelJoin => self.cancel_pending_joins(),
+            NetCommand::CancelJoin => {
+                self.cancel_pending_joins();
+                // Esc also aborts an in-flight Echo Chamber probe.
+                self.echo_probe = None;
+                self.echo_join_retries = 0;
+            }
             _ => {}
         }
         match cmd {
@@ -685,11 +693,17 @@ impl Actor {
             self.remove_member(cid, mid, SystemKind::Timeout).await;
         }
 
-        // Destroy channels that established then hit zero members.
+        // Destroy channels that established then hit zero members, plus
+        // never-established ones past the grace period (zombie listeners).
         let dead: Vec<Uuid> = self
             .channels
             .iter()
-            .filter(|(_, c)| channel::should_destroy(c.ever_established, c.members.len()))
+            .filter(|(_, c)| {
+                channel::should_destroy(c.ever_established, c.members.len())
+                    || (!c.ever_established
+                        && c.members.is_empty()
+                        && c.created.elapsed() > EMPTY_CHANNEL_GRACE)
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in dead {

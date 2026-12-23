@@ -21,8 +21,7 @@ fn now_ms() -> u64 {
 /// dead hosts' registry files linger for the full registry TTL and must
 /// not win candidacy or trigger migration.
 fn echo_beacon_fresh(ann: &Announcement) -> bool {
-    const FRESH: Duration = Duration::from_secs(5);
-    ann.ts.saturating_add(FRESH.as_secs()) >= now_ts()
+    ann.ts.saturating_add(ANNOUNCE_FRESH_SECS) >= now_ts()
 }
 
 impl Actor {
@@ -166,6 +165,7 @@ impl Actor {
                 accept_task,
                 members: HashMap::new(),
                 ever_established: false,
+                created: Instant::now(),
                 rate_max: ECHO_RATE_MAX,
                 rate_window: ECHO_RATE_WINDOW,
             },

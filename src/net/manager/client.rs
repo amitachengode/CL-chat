@@ -190,23 +190,27 @@ impl Actor {
         }
 
         // Non-zero ranks give rank 0 a head start to re-host — but only for
-        // ORPHAN_FALLBACK_DELAY. The dead host may itself have held rank 0,
-        // in which case the lowest-ranked *survivor* must re-host instead of
-        // waiting forever.
-        if rank != 0 && lost_at.elapsed() < ORPHAN_FALLBACK_DELAY {
+        // ORPHAN_FALLBACK_DELAY plus a per-rank stagger, so survivors don't
+        // all fire re-host attempts in the same window. The dead host may
+        // itself have held rank 0, in which case the lowest-ranked
+        // *survivor* must re-host instead of waiting forever.
+        let fallback = ORPHAN_FALLBACK_DELAY + rank.min(4) as u32 * ORPHAN_RETRY;
+        if rank != 0 && lost_at.elapsed() < fallback {
             if let Some(o) = self.orphan.as_mut() {
                 o.next_attempt = Instant::now() + ORPHAN_RETRY;
             }
             return;
         }
 
-        // Re-host the room ourselves. Surviving members see our fresh
-        // announcement on their next attempt and rejoin through discovery.
+        // Re-host the room ourselves. Remote checks stay ON: the dead
+        // host's announcements are excluded by ts-freshness anyway, while a
+        // *live* re-host by another survivor correctly blocks a duplicate
+        // channel with the same code (split-brain prevention).
         if std::env::var("CLCHAT_ORPHAN_DEBUG").is_ok() {
             eprintln!("orphan: re-hosting {code} (rank {rank})");
         }
         match self
-            .create_channel(max_capacity, Some(code.clone()), false)
+            .create_channel(max_capacity, Some(code.clone()), true)
             .await
         {
             Ok((code, port, _cap, _id)) => {

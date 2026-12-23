@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Post-release audit: chat `nickname` is now length-capped server-side like
+  `text` (a hostile peer could previously broadcast an uncapped nickname that
+  every client stored per rendered line).
+- `registry_scan_loop` used a timestamp frozen at startup, so registry file
+  ages and announcement freshness were never re-evaluated — files are now
+  aged against a per-pass `now`, and implausibly large (`>64 KiB`) registry
+  files are skipped instead of loaded into memory.
+- Orphan re-hosting now keeps remote collision checks enabled: the dead
+  host's announcements are already excluded by embedded-`ts` freshness, while
+  a *live* re-host by another survivor correctly blocks a duplicate channel
+  (split-brain). Non-zero ranks also get a per-rank stagger after the
+  fallback delay so survivors don't re-host in the same window.
+- `/ignore` self-match bug: `MembersChanged` no longer overwrites our roster
+  nickname with the raw username unless `/nick` was actually used — the
+  server-assigned display name (echo `name-2` dedup) is authoritative, and the
+  old overwrite could make `/ignore <name>` match our own member id.
+- `ChannelDestroyed` is only handled when it refers to the channel being
+  viewed (hosted channels we already left no longer trigger spurious
+  "echo chamber closed" / "channel destroyed" messages).
+- Channels that never complete a handshake are destroyed after a 10s grace
+  period — a failed create/self-join previously leaked a listener and its
+  announcements for the app's lifetime.
+- Esc (`CancelJoin`) now also aborts an in-flight Echo Chamber probe instead
+  of letting it resolve into a join anyway.
+- Announcement freshness constant unified in `discovery.rs`
+  (`ANNOUNCE_FRESH_SECS`) and shared by the manager, `registry_has_code`, and
+  echo beacon checks; `/code` reports "echo chamber (no code)"; menu `j`/`k`
+  navigation ignores Ctrl-modified keys.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

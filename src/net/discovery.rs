@@ -29,6 +29,12 @@ pub const DISCOVERY_PORT: u16 = 47820;
 
 /// How stale a registry file may be before it is ignored and deleted.
 const REGISTRY_TTL_SECS: u64 = 15;
+/// Max age of an announcement's embedded `ts` for it to count as coming
+/// from a live host. Live hosts rewrite announcements every sweep (~0.5s)
+/// / UDP interval (~1.5s); a dead host's `ts` freezes at death, so files
+/// and beacons older than this are stale even while still inside
+/// [`REGISTRY_TTL_SECS`]. Shared with the manager's freshness checks.
+pub const ANNOUNCE_FRESH_SECS: u64 = 5;
 /// How often the registry directory is scanned.
 const REGISTRY_SCAN: Duration = Duration::from_millis(500);
 
@@ -267,9 +273,11 @@ async fn registry_scan_loop(dir: PathBuf, event_tx: mpsc::Sender<DiscoveryEvent>
     }
     let mut tick = time::interval(REGISTRY_SCAN);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let now = now_ts();
     loop {
         tick.tick().await;
+        // Fresh timestamp per pass — a frozen `now` would make every file
+        // look eternally new/old and break staleness handling.
+        let now = now_ts();
         let mut entries = match fs::read_dir(&dir).await {
             Ok(e) => e,
             Err(_) => continue,
@@ -291,6 +299,11 @@ async fn registry_scan_loop(dir: PathBuf, event_tx: mpsc::Sender<DiscoveryEvent>
                 .unwrap_or(u64::MAX);
             if age > REGISTRY_TTL_SECS {
                 let _ = fs::remove_file(&path).await;
+                continue;
+            }
+            // Announcements are small JSON; skip anything implausibly large
+            // rather than pulling it into memory.
+            if meta.len() > 64 * 1024 {
                 continue;
             }
             let Ok(bytes) = fs::read(&path).await else {
@@ -328,7 +341,7 @@ pub async fn registry_has_code(dir: &std::path::Path, code_hash: &str) -> bool {
             continue;
         };
         if let Ok(ann) = serde_json::from_slice::<Announcement>(&bytes) {
-            if ann.code_hash == code_hash && now.saturating_sub(ann.ts) <= REGISTRY_TTL_SECS {
+            if ann.code_hash == code_hash && now.saturating_sub(ann.ts) <= ANNOUNCE_FRESH_SECS {
                 return true;
             }
         }

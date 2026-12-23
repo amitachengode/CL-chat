@@ -66,6 +66,7 @@ impl Actor {
                 accept_task,
                 members: HashMap::new(),
                 ever_established: false,
+                created: Instant::now(),
                 rate_max: CHAT_RATE_LIMIT,
                 rate_window: Duration::from_secs(1),
             },
@@ -76,9 +77,9 @@ impl Actor {
 
     /// Whether `code` is already taken: by a channel we host, and — when
     /// `check_remote` — by a fresh LAN announcement or another clchat
-    /// instance's registry file on this host. Re-hosting an orphaned room
-    /// passes `false`: the stale announcements it's replacing would
-    /// otherwise block recovery for their full TTL.
+    /// instance's registry file on this host. Only announcements whose
+    /// embedded `ts` is fresh count, so a crashed host's lingering
+    /// registry file can't block recovery while a *live* re-host can.
     async fn code_in_use(&self, code: &str, check_remote: bool) -> bool {
         if self.channels.values().any(|c| c.code == code) {
             return true;
@@ -260,9 +261,12 @@ impl Actor {
                     .await;
             }
             Envelope::Chat(mut msg) => {
-                // The connection's member id is authoritative; text is
-                // re-truncated server-side (clients can't be trusted).
+                // The connection's member id is authoritative; text and
+                // nickname are re-truncated server-side (clients can't be
+                // trusted — an uncapped nickname would be stored per-line
+                // by every peer).
                 msg.member_id = member_id;
+                msg.nickname = msg.nickname.chars().take(MAX_NICKNAME).collect();
                 msg.text = msg.text.chars().take(MAX_CHAT_TEXT).collect();
                 if self.chat_rate_limited(channel_id, member_id) {
                     return;

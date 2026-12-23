@@ -263,6 +263,11 @@ pub struct App {
     /// Lowercased nicknames hidden via `/ignore` — catches peers we haven't
     /// seen a roster entry for yet.
     ignored_names: HashSet<String>,
+    /// True after `/nick`. The server roster keeps the join-time nickname,
+    /// so `MembersChanged` only rewrites our entry in that case — otherwise
+    /// the server-assigned display name (e.g. echo `name-2` dedup) is
+    /// authoritative and must not be overwritten by the pre-dedup username.
+    nick_overridden: bool,
     pub chat: ChatState,
     pub quitting: bool,
     net: mpsc::Sender<NetCommand>,
@@ -288,6 +293,7 @@ impl App {
             auto_echo: false,
             ignored_ids: HashSet::new(),
             ignored_names: HashSet::new(),
+            nick_overridden: false,
             chat: ChatState::default(),
             quitting: false,
             net,
@@ -444,10 +450,10 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up | KeyCode::Char('k') if !ctrl(key) => {
                 self.menu_index = (self.menu_index + MENU.len() - 1) % MENU.len();
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j') if !ctrl(key) => {
                 self.menu_index = (self.menu_index + 1) % MENU.len();
             }
             KeyCode::Enter => match self.menu_index {
@@ -546,7 +552,9 @@ impl App {
     fn handle_slash(&mut self, cmd: SlashCommand) {
         match cmd {
             SlashCommand::Code => {
-                let text = if self.chat.code.is_empty() {
+                let text = if self.chat.is_echo {
+                    "echo chamber (no code)".to_string()
+                } else if self.chat.code.is_empty() {
                     "no active channel".to_string()
                 } else {
                     format!("channel code: {}", self.chat.code)
@@ -584,6 +592,7 @@ impl App {
                         );
                     } else {
                         self.username = name.clone();
+                        self.nick_overridden = true;
                         let _ = self.net.try_send(NetCommand::SetNickname {
                             nickname: name.clone(),
                         });
@@ -753,6 +762,7 @@ impl App {
         self.chat.max_capacity = None;
         self.chat.is_echo = false;
         self.chat.status.clear();
+        self.nick_overridden = false;
     }
 
     // -- network events -----------------------------------------------------
@@ -794,6 +804,7 @@ impl App {
                 self.chat.status = "connected".into();
                 self.chat.scroll_up = 0;
                 self.chat.unread = 0;
+                self.nick_overridden = false;
                 self.state = AppState::Chat;
                 let n = self.chat.members.len();
                 let what = if is_echo { "echo chamber" } else { "channel" };
@@ -850,11 +861,16 @@ impl App {
             }
             NetEvent::MembersChanged { members } => {
                 self.chat.members = members;
-                // The server roster may carry a stale nickname for us —
-                // /nick only travels inside chat messages.
-                if let Some(id) = self.chat.self_id {
-                    if let Some(m) = self.chat.members.iter_mut().find(|m| m.id == id) {
-                        m.nickname = self.username.clone();
+                // Only after /nick does the server roster go stale for us —
+                // then reflect the new name locally. Otherwise the
+                // server-assigned display name (echo dedup suffix etc.) is
+                // authoritative; overwriting it with the raw username could
+                // even make /ignore match our own messages.
+                if self.nick_overridden {
+                    if let Some(id) = self.chat.self_id {
+                        if let Some(m) = self.chat.members.iter_mut().find(|m| m.id == id) {
+                            m.nickname = self.username.clone();
+                        }
                     }
                 }
             }
@@ -866,15 +882,19 @@ impl App {
                 }
             }
             NetEvent::ChannelDestroyed { code } => {
-                if self.chat.is_echo {
-                    // Our hosted echo chamber lost a split-brain or emptied —
-                    // the actor re-probes and rejoins/creates automatically.
-                    self.push_line(
-                        LineKind::System,
-                        "echo chamber closed — finding a new one…".into(),
-                    );
-                } else if self.chat.code == code {
-                    self.enter_select(format!("channel {code} was destroyed"));
+                // Only react when it's the channel we're viewing — we can
+                // host channels we're no longer a member of.
+                if self.chat.code == code {
+                    if self.chat.is_echo {
+                        // Our hosted echo chamber lost a split-brain or
+                        // emptied — the actor re-probes and rejoins/creates.
+                        self.push_line(
+                            LineKind::System,
+                            "echo chamber closed — finding a new one…".into(),
+                        );
+                    } else {
+                        self.enter_select(format!("channel {code} was destroyed"));
+                    }
                 }
             }
             NetEvent::Notice(text) => {
