@@ -46,12 +46,20 @@ Run the TUI with `cargo run`. See `README.md` for multi-terminal test instructio
 
 ## Release Procedure
 
+CI (`.github/workflows/ci.yml`) runs fmt + clippy + tests on Linux,
+Windows, and macOS for every push/PR. Releases are automated:
+
 1. Ensure `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` is green.
-2. Move `agents/CHANGELOG.md` `[Unreleased]` entries under a new `## [X.Y.Z]` heading.
+2. Move `agents/CHANGELOG.md` `[Unreleased]` entries under a new `## [X.Y.Z] - YYYY-MM-DD` heading.
 3. Bump `version` in `Cargo.toml` (SemVer: breaking wire/protocol or UX changes → minor+; the wire protocol version in `src/net/protocol.rs` is tracked separately).
 4. Commit (`chore: release vX.Y.Z`), tag `vX.Y.Z`, push commit + tag.
-5. Build the binary (`cargo build --release`) and publish a GitHub release:
-   `gh release create vX.Y.Z --title "vX.Y.Z" --notes-file <notes> <binary>`.
+5. `.github/workflows/release.yml` verifies the tag matches `Cargo.toml`,
+   builds release binaries for linux-x86_64, windows-x86_64,
+   macos-aarch64, and macos-x86_64, and publishes a GitHub release with
+   the matching CHANGELOG section as notes. Watch it with
+   `gh run watch` / `gh release view vX.Y.Z`.
+6. Manual fallback (only if CI is unavailable): `cargo build --release`
+   and `gh release create vX.Y.Z --title "vX.Y.Z" --notes-file <notes> <binary>`.
 
 ## Doc Hygiene
 
