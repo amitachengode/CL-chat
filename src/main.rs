@@ -72,15 +72,21 @@ enum UiMsg {
     Resize,
 }
 
-/// Args that ask clchat to re-launch itself inside a new terminal window.
-const NEW_WINDOW_FLAGS: [&str; 3] = ["--new-window", "--new-terminal", "-n"];
+/// Args controlling which terminal clchat runs in — stripped before re-exec
+/// so the child never re-launches or misreads them.
+const LAUNCH_FLAGS: [&str; 5] = [
+    "--new-window",
+    "--new-terminal",
+    "-n",
+    "--no-window",
+    "--inline",
+];
 
-/// Forwarded args with the launcher flags stripped (so the child doesn't
-/// recurse into another window).
+/// Forwarded args with the launcher flags stripped.
 fn forwarded_args() -> Vec<String> {
     std::env::args()
         .skip(1)
-        .filter(|a| !NEW_WINDOW_FLAGS.contains(&a.as_str()))
+        .filter(|a| !LAUNCH_FLAGS.contains(&a.as_str()))
         .collect()
 }
 
@@ -88,12 +94,17 @@ fn forwarded_args() -> Vec<String> {
 async fn main() -> io::Result<()> {
     init_logging();
 
-    // `--new-window` (or a non-TTY launch, e.g. a desktop icon): re-exec
-    // inside a fresh terminal and let this process exit. Falls back to
-    // running in place when no terminal emulator is available.
-    let wants_window = std::env::args().any(|a| NEW_WINDOW_FLAGS.contains(&a.as_str()))
-        || !std::io::IsTerminal::is_terminal(&std::io::stdin());
-    if wants_window {
+    // Default: re-exec inside a fresh terminal window and let this process
+    // exit. `--no-window`/`--inline` (or the CLCHAT_INNER marker set on the
+    // re-exec'd child) forces running in place; when no terminal emulator
+    // is available we also fall back to running inline (headless/SSH use
+    // is unaffected).
+    let inline = std::env::var_os("CLCHAT_INNER").is_some()
+        || std::env::args().any(|a| matches!(a.as_str(), "--no-window" | "--inline"));
+    if !inline {
+        // Children inherit this and skip re-launching — prevents an
+        // infinite window-spawning recursion.
+        std::env::set_var("CLCHAT_INNER", "1");
         if let Ok(()) = launch_in_new_terminal() {
             return Ok(());
         }

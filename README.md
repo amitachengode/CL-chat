@@ -21,14 +21,16 @@ cargo run --release
 
 ## Launching in a new terminal window
 
-`clchat --new-window` (aliases: `--new-terminal`, `-n`) re-launches itself
-inside a fresh terminal emulator and exits the current one — handy from
-desktop launchers or scripts. Platform detection: `$TERMINAL`, then
+By default `clchat` re-launches itself inside a fresh terminal emulator
+and exits the launcher — handy from desktop launchers, scripts, or when
+you just want a dedicated window. Platform detection: `$TERMINAL`, then
 konsole/gnome-terminal/alacritty/wezterm/kitty/foot/xterm/etc. on Linux,
 Terminal.app via AppleScript on macOS, `wt` or `cmd /c start` on Windows.
-If no emulator is found it simply runs in the current terminal. Launching
-without a controlling TTY (e.g. a `.desktop` entry) tries a new window
-automatically.
+If no emulator is found it simply runs in the current terminal.
+
+To run in the current terminal instead, use `--no-window` (alias
+`--inline`). `--new-window` / `--new-terminal` / `-n` still work for
+explicitness but are no longer required.
 
 ## Trying it with multiple terminals
 
