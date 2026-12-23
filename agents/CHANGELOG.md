@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Protocol v4: server-authoritative nicknames. The host rewrites every chat
+  frame's `nickname` to the roster name (no impersonation, no oversized
+  names), and `/nick` now propagates for real via a new `SetNick` envelope +
+  `SystemKind::Nick` roster update instead of only changing local echo text.
+- Connect-generation counter: handshake results from connect attempts that
+  were superseded mid-flight (join/create/leave/cancel) are dropped, fixing
+  a race where a slow connect could silently rejoin a channel after `/leave`.
+
 ### Fixed
 
 - Post-release audit: chat `nickname` is now length-capped server-side like

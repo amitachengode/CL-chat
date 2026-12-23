@@ -108,14 +108,17 @@ capacity cap, deterministic membership.
   to twice before surfacing `JoinFailed`.
 - **Identity:** the chamber uses the fixed sentinel code `ECHO` (never
   shown in the UI, reserved from room creation) and reports `is_echo` in
-  `HandshakeAck` (protocol v3).
+  `HandshakeAck` (protocol v4).
 - **Flood protection:** per-member sliding-window rate limit of 5 messages
   per 2 s (rooms keep 10/s) plus the existing 4 KiB payload cap; excess
   messages are dropped with a "slow down" system notice, never a disconnect.
 - **Nickname dedup:** duplicate join names get a deterministic `-2`, `-3`, …
-  suffix at handshake time (case-insensitive) instead of rejection; the
-  host rewrites chat frames carrying the join-time name so roster and
-  messages agree.
+  suffix at handshake time (case-insensitive) instead of rejection.
+- **Authoritative nicknames (v4):** the host rewrites every chat frame's
+  `nickname` to the member's roster name, so peers can't impersonate each
+  other or smuggle oversized names. `/nick` sends `SetNick`; the host
+  sanitizes + dedups it, updates the roster, and broadcasts
+  `SystemKind::Nick` so every client's member list stays in sync.
 - **Recovery:** an echo client's unexpected disconnect re-runs the probe
   (there is no stable host to re-host for), converging on whatever chamber
   is live — including a freshly formed one after total churn.
@@ -140,9 +143,14 @@ capacity cap, deterministic membership.
   entry**. On match it connects over framed TCP.
 - Handshake (`src/net/protocol.rs`): versioned `Envelope`, 4-byte big-endian
   length-prefixed JSON. `HandshakeReq` (version + code + nickname) →
-  `HandshakeAck` (member id + member roster + `max_capacity`) or
+  `HandshakeAck` (member id + member roster + `max_capacity` + `is_echo`) or
   `HandshakeReject` with reason `BadVersion`, `BadCode`, `ChannelFull`, or
-  `ChannelDestroyed`.
+  `ChannelDestroyed`. Mid-session `SetNick` frames carry rename requests;
+  the host answers with a `System(Nick)` roster update.
+- **Connect generations:** every client connect attempt is tagged with a
+  generation counter bumped on join/create/leave/cancel. Handshake results
+  from superseded generations are dropped, so a slow connect can't resurrect
+  a channel the user already left.
 - Connection codes are prefix-tagged (`RM-` unlimited, `P2-` private/cap-2),
   human-typable, drawn from an unambiguous alphabet (no `0/O`, `1/I/L`):
   7 chars ≈ 3.4e10 combinations.
