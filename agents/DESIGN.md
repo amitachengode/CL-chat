@@ -12,7 +12,9 @@ net::manager — single tokio actor (no locks, serialized state)
    |-- host.rs     channel hosting: accept, handshake validation, member
    |               frames, rate limiting, member removal, channel destroy
    |-- client.rs   outbound side: join by code/direct, send chat, leave,
-   |               client handshake/frame handling
+   |               client handshake/frame handling, orphan-room recovery
+   |-- echo.rs     Echo Chamber: probe window, join-or-create decision,
+   |               split-brain tie-break, echo channel creation
    |-- announce.rs discovery cache, pending-join resolution, announcement
    |               fan-out (UDP broadcast + same-host file registry)
    `-- tasks.rs    spawned connection tasks (accept loop, per-conn reader,
@@ -41,12 +43,15 @@ PromptUsername -> ChannelSelect -> Chat
    in handshakes and chat messages.
 2. **ChannelSelect** — menu: *Create Room Chat* (unlimited), *Create Private
    Chat (max 2)*, *Create Room with Limit…* (numeric capacity prompt),
-   *Join by Code*. The limit prompt accepts a positive integer or
-   blank/`0`/`none`/`unlimited` for uncapped; invalid input is rejected with a
-   status message.
+   *Create Room with Custom Code…* (vanity slug + optional limit),
+   *Join by Code*, *Echo Chamber (LAN Lobby)*. The limit prompt accepts a
+   positive integer or blank/`0`/`none`/`unlimited` for uncapped; invalid
+   input is rejected with a status message. `clchat --echo` skips the menu
+   and joins the Echo Chamber right after the username prompt.
 3. **Chat** — unified chat surface for every room. The status bar shows the
-   badge (`PRIVATE` when capacity is exactly 2, else `ROOM`), the immutable
-   code, occupancy (`cur/cap` or `cur/∞`), and connection status.
+   badge (`ECHO`, `PRIVATE` when capacity is exactly 2, else `ROOM`), the
+   immutable code (omitted for Echo), occupancy (`cur/cap` or `cur/∞`), and
+   connection status.
 
 ## Room Model (unified capacity)
 
@@ -67,6 +72,57 @@ lifetime (like its code). The former separate P2P mode was consolidated — a
 - Capacity is enforced **atomically** in `validate_handshake`: admission is
   checked before the member is inserted, so a rejected join mutates nothing
   and existing connections are untouched.
+
+## Custom (vanity) Codes
+
+Room creators can pick their own connection code via *Create Room with
+Custom Code…*: a 3–32 char slug of `A-Z`/`0-9`/`-` (alphanumeric at both
+ends, no double hyphens) after normalization. The reserved `RM-`/`P2-`
+prefixes belong to generated codes, and the `ECHO` sentinel is reserved for
+the Echo Chamber — neither can be claimed as a vanity code. Custom codes are
+collision-checked against locally hosted channels, fresh LAN announcements,
+and same-host registry files before the listener binds; the code is then
+immutable like any other. Orphan re-hosting reuses `code::parse` (which
+accepts generated codes verbatim) so a re-hosted room keeps its exact code.
+
+## Echo Chamber (LAN lobby)
+
+A zero-code, LAN-wide chat room for open lobbies — no connection code, no
+capacity cap, deterministic membership.
+
+- **Probe → join-or-create** (`JoinEcho`, ~1200 ms window): the actor
+  broadcasts an `EchoProbe` packet; hosts answer with their beacon
+  (`kind: Echo` announcement carrying `echo: {created_at_ms, node_id}`). Beacons
+  also arrive via the normal announcement stream (UDP every interval +
+  same-host registry). At the deadline the actor joins the candidate with
+  the smallest `(created_at_ms, node_id)` — or creates and starts beaconing
+  a chamber locally when the LAN is silent.
+- **Split-brain tie-break:** two chambers created simultaneously both
+  beacon; each host compares `(created_at_ms, node_id)` and the loser
+  destroys its listener, stops beaconing, and re-probes — landing in the
+  winner's chamber. Members of the losing chamber see their connections
+  drop and re-probe on their own side, so the whole partition converges.
+- **Freshness guard:** beacons older than ~5 s (`ann.ts`) are ignored, so a
+  dead host's lingering registry file can't win candidacy or trigger a
+  migration to a dead address. Failed echo joins (stale beacon) re-probe up
+  to twice before surfacing `JoinFailed`.
+- **Identity:** the chamber uses the fixed sentinel code `ECHO` (never
+  shown in the UI, reserved from room creation) and reports `is_echo` in
+  `HandshakeAck` (protocol v3).
+- **Flood protection:** per-member sliding-window rate limit of 5 messages
+  per 2 s (rooms keep 10/s) plus the existing 4 KiB payload cap; excess
+  messages are dropped with a "slow down" system notice, never a disconnect.
+- **Nickname dedup:** duplicate join names get a deterministic `-2`, `-3`, …
+  suffix at handshake time (case-insensitive) instead of rejection; the
+  host rewrites chat frames carrying the join-time name so roster and
+  messages agree.
+- **Recovery:** an echo client's unexpected disconnect re-runs the probe
+  (there is no stable host to re-host for), converging on whatever chamber
+  is live — including a freshly formed one after total churn.
+- **UI:** `ECHO` status badge with `N/∞` occupancy and no code, forced
+  unified stream layout regardless of `/align`, and `/ignore` +
+  `/unignore <name>` for locally muting noisy peers (matched by member id
+  and nickname, session-local).
 
 ## Discovery & Handshake
 
@@ -103,6 +159,14 @@ lifetime (like its code). The former separate P2P mode was consolidated — a
   found*.
 - A hosted channel may outlive its creator if peers remain connected; it dies
   with the process otherwise.
+- **Orphan re-hosting:** if our connection drops unexpectedly (host process
+  exited, network blip), surviving members auto-recover instead of seeing
+  "connection lost". Rank-staggered by roster position, the lowest survivor
+  re-hosts the room with the *same immutable code* once no fresh
+  announcement appears (non-zero ranks wait ~5 s first in case the dead host
+  held rank 0); everyone else rejoins through normal discovery. Recovery
+  gives up after ~60 s and only then reports `Disconnected`. `CLCHAT_ORPHAN_DEBUG=1`
+  prints step-by-step diagnostics to stderr.
 
 ## Visual Style
 
@@ -132,3 +196,17 @@ peers left in every room) → `stream` → `auto` (capacity-aware: split only in
 2-person rooms). Message bodies are word-wrapped against
 the width remaining after the prefix *before* right-aligned offsets are
 computed, so wrapped blocks never clip or overflow.
+
+Each chat card also gets a **sender-tinted background**: self messages use a
+dark cyan fill, peers a dark variant of their deterministic palette color —
+the tint spans the full message-area width on every card row.
+
+### Scrolling
+
+- `PageUp`/`PageDown` scroll 10 display rows, `↑`/`↓` scroll 1, mouse wheel
+  scrolls ~3 rows per notch (SGR mouse events in `main.rs`).
+- `scroll_up` counts *display rows* hidden below the viewport; when new
+  messages arrive while scrolled up, the offset grows by each line's rendered
+  height (`chat_line_height` re-plans the line at the current width) so the
+  visible region stays anchored, and an `· N new` unread badge appears.
+- `End`/`Ctrl+End` returns to the tail and clears the unread count.

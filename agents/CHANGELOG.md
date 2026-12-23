@@ -36,6 +36,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/align` (`/layout`) toggle cycling split (default) → stream → auto.
   `src/ui.rs` split into `src/ui/{mod,layout,theme}.rs` with pure,
   unit-tested layout planning.
+- Per-sender card backgrounds (dark cyan self, muted palette per peer).
+- Scroll system: PageUp/PageDown, arrow keys, and mouse-wheel scrolling with
+  display-row anchoring and an unread badge.
+- Custom (vanity) connection codes: 3–32 char slugs with reserved-prefix and
+  `ECHO` protection, remote + registry collision checks.
+- Orphan re-hosting: rooms survive host process death via rank-staggered
+  recovery — lowest survivor re-hosts with the same code, others rejoin.
+- **Echo Chamber**: zero-code LAN lobby — UDP probe window, deterministic
+  `(created_at_ms, node_id)` join-or-create and split-brain tie-break,
+  `ECHO` status badge, forced stream layout, `--echo` flag, 5 msg/2 s rate
+  limit, deterministic nickname dedup (`-2`, `-3`, …), and `/ignore` +
+  `/unignore` local peer muting.
 
 ### Fixed
 
@@ -50,6 +62,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   destroy and pending joins fail fast with `ChannelDestroyed`.
 - Registry files are owner-prefixed so concurrent instances sharing the
   directory no longer delete each other's announcements.
+- Host process death no longer strands room members: survivors rejoin or
+  re-host automatically instead of reporting "connection lost".
+- Orphan recovery could never re-host generated `RM-`/`P2-` codes because
+  re-hosting validated them as custom slugs; it now uses `code::parse`.
+- Actor shutdown now deletes its own registry announcement files so peers
+  don't try to join dead addresses during the registry TTL window.
 
 ### Changed
 
@@ -63,3 +81,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   handshake, members, teardown), `client.rs` (joins, chat, leave),
   `announce.rs` (discovery fan-out), `tasks.rs` (spawned connection I/O).
   Same single-actor architecture; no behavior change.
+- `PROTOCOL_VERSION` bumped to 3: `HandshakeAck` gained `is_echo`,
+  announcements gained `kind`/`echo` metadata, and the discovery socket
+  carries `EchoProbe` packets.

@@ -27,3 +27,9 @@
 - [x] Network actor modularization (`src/net/manager/` split by role)
 - [x] Unified room model with optional `max_capacity` (P2P consolidated into capped rooms)
 - [x] Capacity-aware message alignment + sender colors (`/align` toggle, `src/ui/layout.rs`)
+- [x] Guttered chat cards with per-sender background tints
+- [x] Scroll system: PageUp/Down, arrows, mouse wheel, scroll anchoring + unread badge
+- [x] Custom (vanity) connection codes with collision checks
+- [x] Orphan re-hosting: rooms survive host process death (rank-staggered recovery)
+- [x] Echo Chamber: code-less LAN lobby (probe, deterministic tie-break, flood guards)
+- [x] `/ignore` + `/unignore` local peer muting; `--echo` CLI flag

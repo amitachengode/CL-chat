@@ -3,10 +3,14 @@
 LAN-only terminal chat. Rust + `tokio` + `ratatui` + `crossterm`.
 
 - **Unified rooms** — one channel kind with optional `max_capacity`: unlimited
-  group chat (`RM-XXXX-XXX`) or private 1-on-1 (`P2-XXXX-XXX`, capacity 2),
-  or any custom limit via the capacity prompt
+  group chat (`RM-XXXX-XXX`), private 1-on-1 (`P2-XXXX-XXX`, capacity 2),
+  any custom limit, or your own vanity code
+- **Echo Chamber** — a zero-code LAN lobby: probe once, auto-join the live
+  chamber or create one; `clchat --echo` jumps straight in
 - **Discovery** — UDP broadcast plus a same-host file registry; join by code, no IPs to type
-- **Ephemeral** — heartbeats + grace period; channels die at zero members
+- **Resilient** — heartbeats + grace period; rooms survive the host process
+  dying (survivors re-host or rejoin automatically)
+- **Ephemeral** — channels die at zero members
 
 ## Build & test
 
@@ -40,9 +44,26 @@ cargo run
 number (`2`, `5`, …); blank/`0`/`none`/`unlimited` means no limit. A 3rd joiner
 to a full room gets `join failed: channel is full`.
 
+**Custom code:** *Create Room with Custom Code…* → pick a slug like
+`game-night` → optional limit. The code is collision-checked on the LAN.
+
+**Echo Chamber (any number of terminals):**
+
+```sh
+cargo run            # → nickname → "Echo Chamber (LAN Lobby)"
+cargo run -- --echo  # skips the menu entirely
+```
+
+Everyone probes the LAN for ~1.2 s: whoever finds a live chamber joins it,
+the first to find none creates it and starts beaconing. If two chambers form
+at once, the one with the smaller `(created_at, node_id)` wins and the loser
+migrates automatically. Status bar shows `● ECHO · N/∞` — no code needed.
+Duplicate nicknames become `name-2`, `name-3`, …; chat is rate-limited to
+5 msgs/2 s per peer.
+
 In chat: `Enter` sends, `/help` lists commands (`/code`, `/peers`, `/nick`,
-`/leave`, `/clear`, `/align`, `/quit`). `PgUp`/`PgDn` scroll history, `End` jumps to
-latest. `Ctrl+C` quits.
+`/leave`, `/clear`, `/align`, `/ignore`, `/unignore`, `/quit`). `PgUp`/`PgDn`
+or the mouse wheel scroll history, `End` jumps to latest. `Ctrl+C` quits.
 
 ## How it works
 
@@ -52,12 +73,14 @@ latest. `Ctrl+C` quits.
   handshake reject reasons (`BadVersion`, `BadCode`, `ChannelFull`,
   `ChannelDestroyed`).
 - `src/net/discovery.rs` — UDP broadcast announcements on port **47820**
-  (`channel_id`, `code_hash`, `max_capacity`, `addr:port`, `member_count`) plus a
-  same-host file registry for broadcast-filtered networks.
+  (`channel_id`, `code_hash`, `max_capacity`, `addr:port`, `member_count`,
+  `kind`/`echo` for chambers) plus `EchoProbe` packets and a same-host file
+  registry for broadcast-filtered networks.
 - `src/net/transport.rs` — framed TCP I/O, client handshake.
 - `src/net/manager/` — single actor owning channels/members/connections,
-  split by role (`mod.rs` core + `host.rs`/`client.rs`/`announce.rs`/`tasks.rs`);
-  the UI talks to it only via bounded mpsc channels.
+  split by role (`mod.rs` core + `host.rs`/`client.rs`/`echo.rs`/
+  `announce.rs`/`tasks.rs`); the UI talks to it only via bounded mpsc
+  channels.
 - `src/app.rs`, `src/ui/`, `src/main.rs` — state machine, rendering, and the
   terminal guard (RAII + panic hook).
 
@@ -84,12 +107,15 @@ latest. `Ctrl+C` quits.
 - Messages are plain JSON over TCP — fine for a trusted LAN, not for hostile
   networks.
 - Chat text is capped at 4 KiB per message; frames at 256 KiB; member rosters
-  at 64 for rooms.
+  at 64 for rooms (Echo Chamber shares the ceiling).
+- Echo Chamber chat is rate-limited to 5 messages per 2 s per member
+  (rooms: 10/s); excess is dropped with a "slow down" notice.
 
 ## Tests
 
 `cargo test` runs unit tests (codes, capacity parsing, protocol
-round-trip/framing, capacity admission, state transitions) plus loopback
-integration tests covering the full flow: username → create (unlimited,
-private cap-2, and custom-limit rooms) → discovery join → chat →
-`CHANNEL_FULL` rejection → zero-member teardown.
+round-trip/framing, capacity admission, nickname dedup, rate limiting,
+echo tie-break, state transitions) plus loopback integration tests covering
+the full flow: username → create (unlimited, private cap-2, custom-limit,
+custom-code rooms) → discovery join → chat → `CHANNEL_FULL` rejection →
+host-death re-hosting → Echo Chamber probe/create/join/teardown.

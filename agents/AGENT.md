@@ -37,6 +37,15 @@ Run the TUI with `cargo run`. See `README.md` for multi-terminal test instructio
 - **Conventional Commits**: `feat:`, `fix:`, `refactor:`, `docs:`, `test:` prefixes.
 - **SemVer tags** for releases (`v0.1.0`, `v0.2.0`, ...).
 
+## Release Procedure
+
+1. Ensure `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test` is green.
+2. Move `agents/CHANGELOG.md` `[Unreleased]` entries under a new `## [X.Y.Z]` heading.
+3. Bump `version` in `Cargo.toml` (SemVer: breaking wire/protocol or UX changes → minor+; the wire protocol version in `src/net/protocol.rs` is tracked separately).
+4. Commit (`chore: release vX.Y.Z`), tag `vX.Y.Z`, push commit + tag.
+5. Build the binary (`cargo build --release`) and publish a GitHub release:
+   `gh release create vX.Y.Z --title "vX.Y.Z" --notes-file <notes> <binary>`.
+
 ## Doc Hygiene
 
 - Keep `agents/ROADMAP.md` checkboxes and `agents/CHANGELOG.md` updated as
