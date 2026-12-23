@@ -686,6 +686,9 @@ impl App {
             .find(|m| m.nickname.eq_ignore_ascii_case(target))
         {
             self.ignored_ids.insert(m.id);
+            // Also ignore the exact display name — covers dedup suffixes
+            // (`alice-2`) the user may not have typed.
+            self.ignored_names.insert(m.nickname.to_lowercase());
         }
         self.push_line(LineKind::Local, format!("ignoring {target}"));
     }
@@ -705,6 +708,8 @@ impl App {
             .find(|m| m.nickname.eq_ignore_ascii_case(target))
         {
             self.ignored_ids.remove(&m.id);
+            // Remove the display-name entry too (see cmd_ignore).
+            self.ignored_names.remove(&m.nickname.to_lowercase());
         }
         // Also drop any id whose roster nickname matches (peer may have left).
         self.ignored_ids.retain(|id| {
@@ -762,6 +767,7 @@ impl App {
         self.chat.max_capacity = None;
         self.chat.is_echo = false;
         self.chat.status.clear();
+        self.chat.code.clear();
         self.nick_overridden = false;
     }
 
@@ -860,6 +866,11 @@ impl App {
                 self.push_line(LineKind::System, text);
             }
             NetEvent::MembersChanged { members } => {
+                // Prune ignore ids for peers no longer in the roster —
+                // rejoiners get fresh member ids anyway, and the name
+                // filter still covers them.
+                self.ignored_ids
+                    .retain(|id| members.iter().any(|m| m.id == *id));
                 self.chat.members = members;
                 // Only after /nick does the server roster go stale for us —
                 // then reflect the new name locally. Otherwise the
