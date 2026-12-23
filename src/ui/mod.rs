@@ -431,7 +431,8 @@ fn draw_messages(frame: &mut Frame, area: Rect, app: &App) {
     let bottom_y = total.saturating_sub(height);
     // scroll_up counts display rows hidden below the viewport.
     let y = bottom_y.saturating_sub(app.chat.scroll_up as usize);
-    frame.render_widget(Paragraph::new(Text::from(rows)).scroll((0, y as u16)), area);
+    // Paragraph::scroll takes (y, x) — vertical lines first, then columns.
+    frame.render_widget(Paragraph::new(Text::from(rows)).scroll((y as u16, 0)), area);
 }
 
 /// Horizontal placement decided by [`LinePlan`].

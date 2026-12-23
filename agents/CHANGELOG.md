@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (and keyboard-enhancement disambiguation so Shift+Enter reports its
   modifier on supporting terminals). PageUp/PageDown/arrow keys still
   scroll; `/help` documents both.
+- **Vertical scrolling actually works now**: `Paragraph::scroll` takes a
+  `(y, x)` tuple but the chat passed `(0, scroll_up)`, so every scroll
+  panned the messages *horizontally* instead of vertically. Fixed to
+  `(scroll_up, 0)` — verified PageUp/PageDown/wheel now move through
+  history correctly on all terminals (keyboard scrolling needs no mouse
+  support; horizontal wheel codes map onto the vertical axis for
+  axis-swapped devices).
 
 ### Fixed
 
