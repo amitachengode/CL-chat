@@ -15,7 +15,7 @@ jobs:
     name: verify tag matches Cargo.toml
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check tag == package version
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
@@ -48,7 +48,7 @@ jobs:
             archive: tar.gz
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -67,7 +67,7 @@ jobs:
         shell: bash
         run: |
           cp "target/${{ matrix.target }}/release/clchat.exe" "clchat-${{ matrix.target }}.exe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: clchat-${{ matrix.target }}
           path: |
@@ -80,8 +80,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: clchat-*
           merge-multiple: true
