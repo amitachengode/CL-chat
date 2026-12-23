@@ -90,7 +90,10 @@ impl Actor {
         if self
             .seen_announcements
             .get(&hash)
-            .is_some_and(|(seen, _)| seen.elapsed() < ANNOUNCE_TTL)
+            .is_some_and(|(seen, ann)| {
+                seen.elapsed() < ANNOUNCE_TTL
+                    && now_ts().saturating_sub(ann.ts) <= ANNOUNCE_FRESH_SECS
+            })
         {
             return true;
         }

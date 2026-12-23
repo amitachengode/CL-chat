@@ -400,6 +400,11 @@ struct Actor {
 }
 
 const ANNOUNCE_TTL: Duration = Duration::from_secs(10);
+/// Max age of an announcement's embedded timestamp for it to count as a
+/// live host. Live hosts rewrite announcements every sweep (~0.5s) / UDP
+/// interval (~1.5s); a dead host's `ts` freezes, so this expires stale
+/// beacons in seconds instead of the full registry TTL.
+const ANNOUNCE_FRESH_SECS: u64 = 5;
 const MAX_CHAT_TEXT: usize = 4096;
 const MAX_NICKNAME: usize = 32;
 const PENDING_CONN_TTL: Duration = Duration::from_secs(15);

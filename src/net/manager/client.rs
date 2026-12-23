@@ -17,9 +17,13 @@ impl Actor {
             }
         };
         let hash = code::hash(&normalized);
-        // Fast path: fresh announcement already cached.
+        // Fast path: fresh announcement already cached. The embedded ts must
+        // be fresh too — a crashed host's registry file lingers for its TTL
+        // but its ts is frozen, so it can't send joiners to a dead address.
         if let Some((seen, ann)) = self.seen_announcements.get(&hash) {
-            if seen.elapsed() < ANNOUNCE_TTL {
+            if seen.elapsed() < ANNOUNCE_TTL
+                && now_ts().saturating_sub(ann.ts) <= ANNOUNCE_FRESH_SECS
+            {
                 let req = transport::make_handshake_req(&normalized, &self.nickname);
                 tasks::spawn_client_connect(
                     ann.addr,
@@ -155,12 +159,20 @@ impl Actor {
             (o.code.clone(), o.max_capacity, o.rank, o.lost_at)
         };
         let hash = code::hash(&code);
-        // Only an announcement received *after* the disconnect proves a live
-        // re-host — the dead host's entries linger in the cache for ANNOUNCE_TTL.
+        // Only an announcement that is both recently *received* (after the
+        // disconnect — the dead host's cache entries linger for ANNOUNCE_TTL)
+        // and freshly *timestamped* proves a live re-host. The ts check
+        // matters for crashes: a SIGKILLed host can't delete its registry
+        // file, which keeps re-emitting a stale announcement for the full
+        // registry TTL while its embedded `ts` stays frozen.
         let announced = self
             .seen_announcements
             .get(&hash)
-            .is_some_and(|(seen, _)| seen.elapsed() < ANNOUNCE_TTL && *seen > lost_at);
+            .is_some_and(|(seen, ann)| {
+                seen.elapsed() < ANNOUNCE_TTL
+                    && *seen > lost_at
+                    && now_ts().saturating_sub(ann.ts) <= ANNOUNCE_FRESH_SECS
+            });
 
         if announced {
             if std::env::var("CLCHAT_ORPHAN_DEBUG").is_ok() {

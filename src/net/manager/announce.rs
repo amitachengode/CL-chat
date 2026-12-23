@@ -16,13 +16,19 @@ impl Actor {
         if ann.kind == AnnKind::Echo {
             self.handle_echo_announcement(ann.clone()).await;
         }
-        let mut i = 0;
-        while i < self.pending_joins.len() {
-            if self.pending_joins[i].code_hash == ann.code_hash {
-                let p = self.pending_joins.remove(i);
-                let _ = p.reply.send(Ok(ann.addr));
-            } else {
-                i += 1;
+        // Stale announcements (dead host's lingering registry file — its
+        // embedded ts froze at death) must not satisfy pending joins;
+        // live hosts refresh ts every announce interval/sweep.
+        let live = now_ts().saturating_sub(ann.ts) <= ANNOUNCE_FRESH_SECS;
+        if live {
+            let mut i = 0;
+            while i < self.pending_joins.len() {
+                if self.pending_joins[i].code_hash == ann.code_hash {
+                    let p = self.pending_joins.remove(i);
+                    let _ = p.reply.send(Ok(ann.addr));
+                } else {
+                    i += 1;
+                }
             }
         }
     }
