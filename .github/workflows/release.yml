@@ -40,7 +40,10 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
-          - os: macos-13
+          # x86_64 macOS builds on the arm64 runner — the Xcode SDK is
+          # universal, so --target cross-compiles cleanly and avoids the
+          # slow/deprecated macos-13 Intel runners.
+          - os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
     runs-on: ${{ matrix.os }}
