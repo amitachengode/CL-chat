@@ -10,7 +10,8 @@ use uuid::Uuid;
 /// Current protocol version. Bumped on any breaking wire change.
 /// v2: unified room model — `mode` removed, `max_capacity` added to
 /// `HandshakeAck` and discovery announcements.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// v3: `is_echo` added to `HandshakeAck`; announcements gained `kind`/`echo`.
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// A connected member as seen by peers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +34,8 @@ pub struct HandshakeAck {
     pub code: String,
     /// Participant limit chosen at creation; `None` = unlimited.
     pub max_capacity: Option<u16>,
+    /// True when this channel is the LAN-wide Echo Chamber lobby.
+    pub is_echo: bool,
     /// Server-assigned id for this connection.
     pub member_id: Uuid,
     /// Current member roster (includes the joiner).
@@ -142,6 +145,7 @@ mod tests {
                 channel_id: Uuid::new_v4(),
                 code: "P2-ABCD-234".into(),
                 max_capacity: Some(2),
+                is_echo: false,
                 member_id: Uuid::new_v4(),
                 members: vec![MemberInfo {
                     id: Uuid::new_v4(),

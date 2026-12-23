@@ -3,19 +3,32 @@
 
 use super::*;
 
+/// Result of a successful handshake validation — everything the accept path
+/// needs to admit the member and build the ack.
+struct HandshakeValidation {
+    member_id: Uuid,
+    /// Roster including the joiner; the last entry carries the
+    /// deduplicated display nickname.
+    members: Vec<MemberInfo>,
+    code: String,
+    max_capacity: Option<u16>,
+    is_echo: bool,
+}
+
 impl Actor {
     /// Create a channel. `custom_code` selects a user-chosen vanity code
     /// (validated + collision-checked); `None` generates a random one.
     /// `check_remote` controls whether LAN/registry announcements count as
     /// code collisions — orphan re-hosting passes `false` so the dead
     /// host's stale announcements don't block recovery.
-    /// Returns `(code, tcp_port, max_capacity)` or a user-facing error.
+    /// Returns `(code, tcp_port, max_capacity, channel_id)` or a user-facing
+    /// error.
     pub(super) async fn create_channel(
         &mut self,
         max_capacity: Option<u16>,
         custom_code: Option<String>,
         check_remote: bool,
-    ) -> Result<(String, u16, Option<u16>), String> {
+    ) -> Result<(String, u16, Option<u16>, Uuid), String> {
         // `Some(0)` is meaningless — treat it as unlimited.
         let max_capacity = max_capacity.filter(|n| *n > 0);
         let code = match custom_code {
@@ -26,6 +39,10 @@ impl Actor {
                 .map_err(|_| "invalid code — use 3–32 letters/digits/hyphens".to_string())?,
             None => code::generate(max_capacity),
         };
+        // The Echo Chamber sentinel is reserved — rooms can't claim it.
+        if code == ECHO_CODE {
+            return Err("that code is reserved".to_string());
+        }
         if self.code_in_use(&code, check_remote).await {
             return Err("that code is already in use on this network".to_string());
         }
@@ -43,14 +60,18 @@ impl Actor {
                 code_hash: code::hash(&code),
                 code: code.clone(),
                 max_capacity,
+                is_echo: false,
+                echo: None,
                 tcp_port: port,
                 accept_task,
                 members: HashMap::new(),
                 ever_established: false,
+                rate_max: CHAT_RATE_LIMIT,
+                rate_window: Duration::from_secs(1),
             },
         );
         self.push_announcements().await;
-        Ok((code, port, max_capacity))
+        Ok((code, port, max_capacity, channel_id))
     }
 
     /// Whether `code` is already taken: by a channel we host, and — when
@@ -108,11 +129,22 @@ impl Actor {
     ) {
         let pending = self.pending_conns.remove(&token);
         match self.validate_handshake(channel_id, &req) {
-            Ok((member_id, members, code, max_capacity)) => {
+            Ok(HandshakeValidation {
+                member_id,
+                members,
+                code,
+                max_capacity,
+                is_echo,
+            }) => {
                 let (out_tx, out_rx) = mpsc::channel::<Envelope>(self.cfg.conn_queue);
+                // The roster's last entry is our deduplicated display name.
+                let display_nick = members
+                    .last()
+                    .map(|m| m.nickname.clone())
+                    .unwrap_or_else(|| sanitize_nickname(&req.nickname));
                 let info = MemberInfo {
                     id: member_id,
-                    nickname: sanitize_nickname(&req.nickname),
+                    nickname: display_nick,
                 };
                 let reader = pending
                     .map(|p| p.handle)
@@ -123,6 +155,7 @@ impl Actor {
                         member_id,
                         Member {
                             info: info.clone(),
+                            join_nick: sanitize_nickname(&req.nickname),
                             out: out_tx.clone(),
                             last_seen: Instant::now(),
                             reader,
@@ -134,6 +167,7 @@ impl Actor {
                     channel_id,
                     code,
                     max_capacity,
+                    is_echo,
                     member_id,
                     members,
                 };
@@ -175,7 +209,7 @@ impl Actor {
         &self,
         channel_id: Uuid,
         req: &HandshakeReq,
-    ) -> Result<(Uuid, Vec<MemberInfo>, String, Option<u16>), RejectReason> {
+    ) -> Result<HandshakeValidation, RejectReason> {
         let Some(ch) = self.channels.get(&channel_id) else {
             return Err(RejectReason::ChannelDestroyed);
         };
@@ -186,12 +220,23 @@ impl Actor {
         }
         channel::admit(ch.max_capacity, ch.members.len())?;
         let member_id = Uuid::new_v4();
+        let base = sanitize_nickname(&req.nickname);
+        // Duplicate names get a deterministic "-N" suffix instead of a
+        // rejection — important for the open Echo Chamber lobby.
+        let display =
+            channel::unique_nickname(&base, ch.members.values().map(|m| m.info.nickname.as_str()));
         let mut members: Vec<MemberInfo> = ch.members.values().map(|m| m.info.clone()).collect();
         members.push(MemberInfo {
             id: member_id,
-            nickname: sanitize_nickname(&req.nickname),
+            nickname: display,
         });
-        Ok((member_id, members, ch.code.clone(), ch.max_capacity))
+        Ok(HandshakeValidation {
+            member_id,
+            members,
+            code: ch.code.clone(),
+            max_capacity: ch.max_capacity,
+            is_echo: ch.is_echo,
+        })
     }
 
     pub(super) async fn on_member_frame(
@@ -219,7 +264,15 @@ impl Actor {
                 if self.chat_rate_limited(channel_id, member_id) {
                     return;
                 }
-                if let Some(ch) = self.channels.get(&channel_id) {
+                // Rewrite the join-time nickname to the deduplicated display
+                // name so roster and messages agree; post-/nick names pass
+                // through untouched.
+                if let Some(ch) = self.channels.get_mut(&channel_id) {
+                    if let Some(m) = ch.members.get_mut(&member_id) {
+                        if msg.nickname == m.join_nick {
+                            msg.nickname = m.info.nickname.clone();
+                        }
+                    }
                     broadcast(ch, &Envelope::Chat(msg));
                 }
             }
@@ -227,7 +280,7 @@ impl Actor {
         }
     }
 
-    /// Sliding-window rate limit: max CHAT_RATE_LIMIT msgs/sec per member.
+    /// Sliding-window rate limit per channel policy (rooms: 10/s, echo: 5/2s).
     /// Returns true when the message should be dropped.
     fn chat_rate_limited(&mut self, channel_id: Uuid, member_id: Uuid) -> bool {
         let Some(ch) = self.channels.get_mut(&channel_id) else {
@@ -237,14 +290,7 @@ impl Actor {
             return false;
         };
         let now = Instant::now();
-        while m
-            .chat_times
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1))
-        {
-            m.chat_times.pop_front();
-        }
-        if m.chat_times.len() >= CHAT_RATE_LIMIT {
+        if channel::rate_limited(&mut m.chat_times, now, ch.rate_max, ch.rate_window) {
             let _ = m.out.try_send(Envelope::System(SystemMessage {
                 kind: SystemKind::Info,
                 member: None,
@@ -253,7 +299,6 @@ impl Actor {
             }));
             return true;
         }
-        m.chat_times.push_back(now);
         false
     }
 

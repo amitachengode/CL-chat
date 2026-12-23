@@ -76,6 +76,34 @@ pub fn default_local_dir() -> PathBuf {
     std::env::temp_dir().join("clchat")
 }
 
+/// Kind of channel an announcement describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnKind {
+    /// Ordinary room (generated or custom code).
+    #[default]
+    Room,
+    /// LAN-wide Echo Chamber lobby — no code, deterministic tie-break.
+    Echo,
+}
+
+/// Tie-breaker identity for Echo Chamber beacons: the chamber with the
+/// lexicographically smaller `(created_at_ms, node_id)` wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EchoMeta {
+    /// Milliseconds since epoch when the chamber was created.
+    pub created_at_ms: u64,
+    /// Id of the hosting clchat instance.
+    pub node_id: Uuid,
+}
+
+impl EchoMeta {
+    /// True when `self` beats `other` in the split-brain tie-break.
+    pub fn wins_over(&self, other: &EchoMeta) -> bool {
+        (self.created_at_ms, self.node_id) < (other.created_at_ms, other.node_id)
+    }
+}
+
 /// A single channel announcement heard on the LAN (or local registry).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Announcement {
@@ -89,6 +117,27 @@ pub struct Announcement {
     pub member_count: u32,
     /// Unix seconds when the announcing host sent this.
     pub ts: u64,
+    /// Room vs Echo Chamber.
+    #[serde(default)]
+    pub kind: AnnKind,
+    /// Present only on Echo Chamber beacons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo: Option<EchoMeta>,
+}
+
+/// Broadcast probe asking Echo Chamber hosts to re-announce themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EchoProbe {
+    pub node_id: Uuid,
+}
+
+/// Inbound discovery traffic delivered to the actor.
+#[derive(Debug)]
+pub enum DiscoveryEvent {
+    /// A channel announcement (room or echo beacon).
+    Announce(Announcement),
+    /// An Echo Chamber probe from another instance (`from` = sender addr).
+    EchoProbe { node_id: Uuid, from: SocketAddr },
 }
 
 /// Handle to the discovery task.
@@ -96,8 +145,10 @@ pub struct Discovery {
     /// Send the current set of locally-hosted channel announcements.
     /// The task re-broadcasts them every `announce_interval`.
     pub update_tx: mpsc::Sender<Vec<Announcement>>,
-    /// Stream of announcements heard from other hosts (and our own).
-    pub events: mpsc::Receiver<Announcement>,
+    /// Trigger an Echo Chamber probe broadcast.
+    pub probe_tx: mpsc::Sender<EchoProbe>,
+    /// Stream of announcements and probes heard from other hosts.
+    pub events: mpsc::Receiver<DiscoveryEvent>,
 }
 
 /// Spawn the discovery task (UDP socket + optional local registry scanner).
@@ -116,7 +167,8 @@ pub async fn spawn(config: DiscoveryConfig) -> std::io::Result<Discovery> {
     let udp = UdpSocket::from_std(socket.into())?;
 
     let (update_tx, mut update_rx) = mpsc::channel::<Vec<Announcement>>(16);
-    let (event_tx, event_rx) = mpsc::channel::<Announcement>(256);
+    let (probe_tx, mut probe_rx) = mpsc::channel::<EchoProbe>(8);
+    let (event_tx, event_rx) = mpsc::channel::<DiscoveryEvent>(256);
 
     // Local registry scanner: reads announcement files written by other
     // clchat instances on this machine.
@@ -137,15 +189,37 @@ pub async fn spawn(config: DiscoveryConfig) -> std::io::Result<Discovery> {
                 Some(list) = update_rx.recv() => {
                     announcements = list;
                 }
+                Some(probe) = probe_rx.recv() => {
+                    // Broadcast the probe; hosts answer via the actor (the
+                    // actor owns the beacon content and re-announces).
+                    if let Ok(payload) = serde_json::to_vec(&probe) {
+                        let _ = udp.send_to(&payload, config.announce_to).await;
+                    }
+                }
                 res = udp.recv_from(&mut buf) => {
                     match res {
-                        Ok((len, _from)) => {
-                            match serde_json::from_slice::<Announcement>(&buf[..len]) {
-                                Ok(ann) => {
-                                    debug!(channel = %ann.channel_id, "discovery: udp announcement");
-                                    let _ = event_tx.try_send(ann);
+                        Ok((len, from)) => {
+                            let payload = &buf[..len];
+                            if let Ok(ann) = serde_json::from_slice::<Announcement>(payload) {
+                                debug!(channel = %ann.channel_id, "discovery: udp announcement");
+                                let _ = event_tx.try_send(DiscoveryEvent::Announce(ann));
+                            } else if let Ok(probe) = serde_json::from_slice::<EchoProbe>(payload) {
+                                debug!("discovery: echo probe");
+                                // Reply unicast with our echo beacon, if any.
+                                if let Some(echo_ann) = announcements
+                                    .iter()
+                                    .find(|a| a.kind == AnnKind::Echo)
+                                {
+                                    if let Ok(payload) = serde_json::to_vec(echo_ann) {
+                                        let _ = udp.send_to(&payload, from).await;
+                                    }
                                 }
-                                Err(e) => debug!("discovery: bad announcement: {e}"),
+                                let _ = event_tx.try_send(DiscoveryEvent::EchoProbe {
+                                    node_id: probe.node_id,
+                                    from,
+                                });
+                            } else {
+                                debug!("discovery: bad announcement");
                             }
                         }
                         Err(e) => warn!("discovery: recv error: {e}"),
@@ -175,6 +249,7 @@ pub async fn spawn(config: DiscoveryConfig) -> std::io::Result<Discovery> {
 
     Ok(Discovery {
         update_tx,
+        probe_tx,
         events: event_rx,
     })
 }
@@ -185,7 +260,7 @@ pub async fn spawn(config: DiscoveryConfig) -> std::io::Result<Discovery> {
 
 /// Periodically scan `dir` for `*.json` announcement files and forward fresh
 /// ones into the event stream. Stale files are deleted.
-async fn registry_scan_loop(dir: PathBuf, event_tx: mpsc::Sender<Announcement>) {
+async fn registry_scan_loop(dir: PathBuf, event_tx: mpsc::Sender<DiscoveryEvent>) {
     if fs::create_dir_all(&dir).await.is_err() {
         warn!("discovery: cannot create registry dir {dir:?}");
         return;
@@ -223,7 +298,7 @@ async fn registry_scan_loop(dir: PathBuf, event_tx: mpsc::Sender<Announcement>) 
             };
             match serde_json::from_slice::<Announcement>(&bytes) {
                 Ok(ann) if now.saturating_sub(ann.ts) <= REGISTRY_TTL_SECS => {
-                    let _ = event_tx.try_send(ann);
+                    let _ = event_tx.try_send(DiscoveryEvent::Announce(ann));
                 }
                 _ => {
                     let _ = fs::remove_file(&path).await;
@@ -315,5 +390,34 @@ pub async fn sync_local_registry(
                 let _ = fs::rename(&tmp, &path).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_tie_break_is_deterministic() {
+        let a = EchoMeta {
+            created_at_ms: 1000,
+            node_id: Uuid::from_u128(1),
+        };
+        let b = EchoMeta {
+            created_at_ms: 1000,
+            node_id: Uuid::from_u128(2),
+        };
+        let later = EchoMeta {
+            created_at_ms: 2000,
+            node_id: Uuid::from_u128(0),
+        };
+        // Older created_at_ms wins regardless of node_id.
+        assert!(a.wins_over(&later));
+        assert!(!later.wins_over(&a));
+        // Equal timestamps: smaller node_id wins.
+        assert!(a.wins_over(&b));
+        assert!(!b.wins_over(&a));
+        // Antisymmetry: exactly one side wins (never equal metas here).
+        assert!(a.wins_over(&b) != b.wins_over(&a));
     }
 }

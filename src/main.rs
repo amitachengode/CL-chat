@@ -82,7 +82,9 @@ async fn main() -> io::Result<()> {
         .await
         .map_err(|e| io::Error::other(format!("network init failed: {e}")))?;
 
+    let auto_echo = std::env::args().any(|a| a == "--echo");
     let mut app = App::new(endpoints.commands.clone());
+    app.auto_echo = auto_echo;
     let mut net_rx = endpoints.events;
 
     // crossterm is blocking; pump events from a dedicated thread. Ctrl+C is

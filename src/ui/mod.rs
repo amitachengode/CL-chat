@@ -251,9 +251,11 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App) {
-    // Private rooms (exactly 2 participants allowed) get their own badge;
+    // Echo Chamber gets its own badge; private rooms (cap 2) get PRIVATE;
     // every other room is a group room.
-    let badge = if app.chat.max_capacity == Some(2) {
+    let badge = if app.chat.is_echo {
+        "ECHO"
+    } else if app.chat.max_capacity == Some(2) {
         "PRIVATE"
     } else {
         "ROOM"
@@ -271,15 +273,18 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         Color::Yellow
     };
 
-    let mut spans = vec![
-        Span::styled(
-            format!(" {badge} "),
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(format!(" {}", app.chat.code)),
+    let mut spans = vec![Span::styled(
+        format!(" {badge} "),
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    )];
+    // Echo Chamber has no connection code to show.
+    if !app.chat.is_echo {
+        spans.push(Span::raw(format!(" {}", app.chat.code)));
+    }
+    spans.extend([
         Span::styled(
             format!("  ·  {cap_text} peers"),
             Style::default().fg(Color::DarkGray),
@@ -288,7 +293,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             format!("  ·  {}", app.chat.status),
             Style::default().fg(status_color),
         ),
-    ];
+    ]);
     if app.chat.unread > 0 {
         spans.push(Span::styled(
             format!("  ·  {} new", app.chat.unread),
@@ -348,7 +353,13 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_messages(frame: &mut Frame, area: Rect, app: &App) {
     let height = area.height as usize;
     let width = area.width.max(1) as usize;
-    let plans = layout::plan(&app.chat.lines, app.chat.max_capacity, app.layout, width);
+    // Echo Chamber forces the unified stream layout regardless of /align.
+    let mode = if app.chat.is_echo {
+        layout::AlignMode::Stream
+    } else {
+        app.layout
+    };
+    let plans = layout::plan(&app.chat.lines, app.chat.max_capacity, mode, width);
     let rows: Vec<Line> = app
         .chat
         .lines

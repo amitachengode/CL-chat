@@ -3,6 +3,8 @@
 //! Pure UI-facing logic: the app never touches sockets. It sends
 //! [`NetCommand`]s into the network actor and consumes [`NetEvent`]s.
 
+use std::collections::HashSet;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -59,6 +61,8 @@ pub struct ChatLine {
 pub struct ChatState {
     /// Participant limit of the active room; `None` = unlimited.
     pub max_capacity: Option<u16>,
+    /// True while the active channel is the Echo Chamber lobby.
+    pub is_echo: bool,
     pub code: String,
     /// Transient status shown in the status bar ("connecting…", "connected"…).
     pub status: String,
@@ -151,6 +155,10 @@ pub enum SlashCommand {
     Clear,
     /// Cycle the message layout: auto → split → stream.
     Align,
+    /// Hide a peer's messages locally: `/ignore <name>`.
+    Ignore(Option<String>),
+    /// Stop hiding a peer: `/unignore <name>`.
+    Unignore(Option<String>),
     Help,
     Quit,
     Unknown(String),
@@ -176,6 +184,16 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
         "/leave" => SlashCommand::Leave,
         "/clear" => SlashCommand::Clear,
         "/align" | "/layout" => SlashCommand::Align,
+        "/ignore" => SlashCommand::Ignore(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }),
+        "/unignore" => SlashCommand::Unignore(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        }),
         "/help" => SlashCommand::Help,
         "/quit" | "/exit" => SlashCommand::Quit,
         other => SlashCommand::Unknown(other.to_string()),
@@ -185,12 +203,13 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
 const MAX_INPUT: usize = 1024;
 const MAX_NICK: usize = 32;
 const MAX_LINES: usize = 1000;
-const MENU: [&str; 5] = [
+const MENU: [&str; 6] = [
     "Create Room Chat",
     "Create Private Chat (max 2)",
     "Create Room with Limit…",
     "Create Room with Custom Code…",
     "Join by Code",
+    "Echo Chamber (LAN Lobby)",
 ];
 
 /// Error returned by [`parse_capacity`] for unparseable input.
@@ -236,6 +255,14 @@ pub struct App {
     pub msg_width: usize,
     /// Message layout preference (`/align`); persists across channels.
     pub layout: AlignMode,
+    /// `--echo` CLI flag: jump straight into the Echo Chamber after the
+    /// username prompt.
+    pub auto_echo: bool,
+    /// Member ids hidden via `/ignore` (session-local).
+    ignored_ids: HashSet<Uuid>,
+    /// Lowercased nicknames hidden via `/ignore` — catches peers we haven't
+    /// seen a roster entry for yet.
+    ignored_names: HashSet<String>,
     pub chat: ChatState,
     pub quitting: bool,
     net: mpsc::Sender<NetCommand>,
@@ -258,6 +285,9 @@ impl App {
             pending_custom_code: None,
             msg_width: 80,
             layout: AlignMode::default(),
+            auto_echo: false,
+            ignored_ids: HashSet::new(),
+            ignored_names: HashSet::new(),
             chat: ChatState::default(),
             quitting: false,
             net,
@@ -296,6 +326,13 @@ impl App {
                 self.username_input.clear();
                 self.state = AppState::ChannelSelect;
                 self.select_status = String::new();
+                if self.auto_echo {
+                    self.auto_echo = false;
+                    self.select_status = "joining echo chamber…".into();
+                    let _ = self.net.try_send(NetCommand::JoinEcho {
+                        nickname: self.username.clone(),
+                    });
+                }
             }
             _ => {}
         }
@@ -427,10 +464,17 @@ impl App {
                     self.custom_code_input.clear();
                     self.select_status = String::new();
                 }
-                _ => {
+                4 => {
                     self.entering_code = true;
                     self.code_input.clear();
                     self.select_status = String::new();
+                }
+                _ => {
+                    // "Echo Chamber (LAN Lobby)" — no code, probe + auto-join.
+                    self.select_status = "joining echo chamber…".into();
+                    let _ = self.net.try_send(NetCommand::JoinEcho {
+                        nickname: self.username.clone(),
+                    });
                 }
             },
             KeyCode::Esc => {
@@ -570,6 +614,8 @@ impl App {
                     format!("layout: {}", self.layout.describe()),
                 );
             }
+            SlashCommand::Ignore(name) => self.cmd_ignore(name),
+            SlashCommand::Unignore(name) => self.cmd_unignore(name),
             SlashCommand::Help => {
                 for h in [
                     "/code — show channel code",
@@ -578,6 +624,8 @@ impl App {
                     "/leave — leave channel",
                     "/clear — clear history",
                     "/align — cycle layout (auto/split/stream)",
+                    "/ignore <name> — hide a peer's messages",
+                    "/unignore <name> — show them again",
                     "/help — this help",
                     "/quit — exit clchat",
                 ] {
@@ -589,6 +637,81 @@ impl App {
                 self.push_line(LineKind::Error, format!("unknown command {c} — try /help"));
             }
         }
+    }
+
+    /// `/ignore <name>`: hide a peer locally. Resolves against the roster
+    /// for a stable member id, and always records the nickname so peers we
+    /// haven't seen yet are hidden too.
+    fn cmd_ignore(&mut self, name: Option<String>) {
+        let Some(raw) = name else {
+            if self.ignored_names.is_empty() {
+                self.push_line(LineKind::Local, "no ignored peers".into());
+            } else {
+                let mut names: Vec<&String> = self.ignored_names.iter().collect();
+                names.sort();
+                self.push_line(
+                    LineKind::Local,
+                    format!(
+                        "ignoring: {}",
+                        names
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
+            }
+            return;
+        };
+        let target = raw.trim();
+        if target.is_empty() {
+            self.push_line(LineKind::Error, "usage: /ignore <name>".into());
+            return;
+        }
+        let lower = target.to_lowercase();
+        self.ignored_names.insert(lower.clone());
+        if let Some(m) = self
+            .chat
+            .members
+            .iter()
+            .find(|m| m.nickname.eq_ignore_ascii_case(target))
+        {
+            self.ignored_ids.insert(m.id);
+        }
+        self.push_line(LineKind::Local, format!("ignoring {target}"));
+    }
+
+    fn cmd_unignore(&mut self, name: Option<String>) {
+        let Some(raw) = name else {
+            self.push_line(LineKind::Error, "usage: /unignore <name>".into());
+            return;
+        };
+        let target = raw.trim();
+        let lower = target.to_lowercase();
+        self.ignored_names.remove(&lower);
+        if let Some(m) = self
+            .chat
+            .members
+            .iter()
+            .find(|m| m.nickname.eq_ignore_ascii_case(target))
+        {
+            self.ignored_ids.remove(&m.id);
+        }
+        // Also drop any id whose roster nickname matches (peer may have left).
+        self.ignored_ids.retain(|id| {
+            !self
+                .chat
+                .members
+                .iter()
+                .any(|m| m.id == *id && m.nickname.eq_ignore_ascii_case(target))
+        });
+        self.push_line(LineKind::Local, format!("unignored {target}"));
+    }
+
+    /// True when a chat message should be hidden by `/ignore`.
+    fn is_ignored(&self, member_id: Uuid, nickname: &str) -> bool {
+        self.ignored_ids.contains(&member_id)
+            || self.ignored_names.contains(&nickname.to_lowercase())
     }
 
     /// Quit the app (sends Leave + relies on main to send Shutdown).
@@ -628,6 +751,7 @@ impl App {
         self.chat.members.clear();
         self.chat.self_id = None;
         self.chat.max_capacity = None;
+        self.chat.is_echo = false;
         self.chat.status.clear();
     }
 
@@ -636,14 +760,19 @@ impl App {
     pub fn handle_net_event(&mut self, ev: NetEvent) {
         match ev {
             NetEvent::ChannelCreated {
-                code, max_capacity, ..
+                code,
+                max_capacity,
+                is_echo,
+                ..
             } => {
                 self.chat.code = code;
                 self.chat.max_capacity = max_capacity;
+                self.chat.is_echo = is_echo;
                 self.chat.status = "waiting for connection…".into();
             }
             NetEvent::Joined {
                 max_capacity,
+                is_echo,
                 code,
                 member_id,
                 members,
@@ -657,6 +786,7 @@ impl App {
                     self.chat.cursor = 0;
                 }
                 self.chat.max_capacity = max_capacity;
+                self.chat.is_echo = is_echo;
                 self.chat.code = code.clone();
                 self.chat.members = members;
                 self.chat.self_id = Some(member_id);
@@ -666,10 +796,11 @@ impl App {
                 self.chat.unread = 0;
                 self.state = AppState::Chat;
                 let n = self.chat.members.len();
+                let what = if is_echo { "echo chamber" } else { "channel" };
                 self.push_line(
                     LineKind::System,
                     format!(
-                        "{} {code} ({n} member{})",
+                        "{} {what} ({n} member{})",
                         if rejoin {
                             "reconnected to"
                         } else {
@@ -706,6 +837,9 @@ impl App {
                 text,
                 ts,
             } => {
+                if self.is_ignored(member_id, &nickname) {
+                    return;
+                }
                 self.push_chat_line(ts, member_id, nickname, text);
                 if self.chat.scroll_up > 0 {
                     self.chat.unread += 1;
@@ -732,7 +866,14 @@ impl App {
                 }
             }
             NetEvent::ChannelDestroyed { code } => {
-                if self.chat.code == code {
+                if self.chat.is_echo {
+                    // Our hosted echo chamber lost a split-brain or emptied —
+                    // the actor re-probes and rejoins/creates automatically.
+                    self.push_line(
+                        LineKind::System,
+                        "echo chamber closed — finding a new one…".into(),
+                    );
+                } else if self.chat.code == code {
                     self.enter_select(format!("channel {code} was destroyed"));
                 }
             }
@@ -783,7 +924,22 @@ impl App {
 
     /// Display-row height a line will occupy at the current viewport width.
     fn line_height(&self, line: &ChatLine) -> usize {
-        crate::ui::chat_line_height(line, self.chat.max_capacity, self.layout, self.msg_width)
+        crate::ui::chat_line_height(
+            line,
+            self.chat.max_capacity,
+            self.effective_layout(),
+            self.msg_width,
+        )
+    }
+
+    /// Echo Chamber always uses the unified left-aligned stream, whatever
+    /// `/align` is set to.
+    fn effective_layout(&self) -> AlignMode {
+        if self.chat.is_echo {
+            AlignMode::Stream
+        } else {
+            self.layout
+        }
     }
 
     /// Keep the viewport anchored when scrolled up: rows appended at the
@@ -815,7 +971,7 @@ impl App {
         // Auto-follow: if at bottom already, nothing to do — scroll_up stays 0.
     }
 
-    pub fn menu_items(&self) -> [&'static str; 5] {
+    pub fn menu_items(&self) -> [&'static str; 6] {
         MENU
     }
 }
@@ -877,6 +1033,15 @@ mod tests {
         assert_eq!(parse_slash("/align"), Some(SlashCommand::Align));
         assert_eq!(parse_slash("/layout"), Some(SlashCommand::Align));
         assert_eq!(
+            parse_slash("/ignore bob"),
+            Some(SlashCommand::Ignore(Some("bob".into())))
+        );
+        assert_eq!(parse_slash("/ignore"), Some(SlashCommand::Ignore(None)));
+        assert_eq!(
+            parse_slash("/unignore bob"),
+            Some(SlashCommand::Unignore(Some("bob".into())))
+        );
+        assert_eq!(
             parse_slash("/bogus"),
             Some(SlashCommand::Unknown("/bogus".into()))
         );
@@ -909,7 +1074,7 @@ mod tests {
         assert_eq!(a.menu_index, 1);
         a.handle_key(key(KeyCode::Up));
         a.handle_key(key(KeyCode::Up));
-        assert_eq!(a.menu_index, 4); // wraps (5 items)
+        assert_eq!(a.menu_index, 5); // wraps (6 items)
     }
 
     #[test]
@@ -1145,6 +1310,7 @@ mod tests {
                                            // Rejoin with the same code keeps history.
         a.handle_net_event(NetEvent::Joined {
             max_capacity: None,
+            is_echo: false,
             code: "RM-AAAA-111".into(),
             member_id: Uuid::new_v4(),
             members: vec![],
@@ -1152,5 +1318,61 @@ mod tests {
         assert_eq!(a.state, AppState::Chat);
         assert!(a.chat.lines.iter().any(|l| l.text.contains("before drop")));
         assert_eq!(a.chat.status, "connected");
+    }
+
+    #[test]
+    fn echo_menu_joins_without_code() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut a = App::new(tx);
+        type_str(&mut a, "x");
+        a.handle_key(key(KeyCode::Enter));
+        // "Echo Chamber (LAN Lobby)" is the last menu item (index 5).
+        for _ in 0..5 {
+            a.handle_key(key(KeyCode::Down));
+        }
+        a.handle_key(key(KeyCode::Enter));
+        assert!(a.select_status.contains("echo"));
+        match rx.try_recv() {
+            Ok(NetCommand::JoinEcho { nickname }) => assert_eq!(nickname, "x"),
+            other => panic!("expected JoinEcho, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn echo_forces_stream_layout() {
+        let mut a = app();
+        a.state = AppState::Chat;
+        a.layout = AlignMode::Split;
+        a.chat.is_echo = true;
+        assert_eq!(a.effective_layout(), AlignMode::Stream);
+        a.chat.is_echo = false;
+        assert_eq!(a.effective_layout(), AlignMode::Split);
+    }
+
+    #[test]
+    fn ignore_hides_and_unignore_restores_chat() {
+        let mut a = app();
+        a.state = AppState::Chat;
+        let id = Uuid::new_v4();
+        a.chat.self_id = Some(Uuid::new_v4());
+        a.chat.members = vec![MemberInfo {
+            id,
+            nickname: "bob".into(),
+        }];
+        let spam = || NetEvent::Chat {
+            member_id: id,
+            nickname: "bob".into(),
+            text: "spam".into(),
+            ts: 1,
+        };
+        type_str(&mut a, "/ignore bob");
+        a.handle_key(key(KeyCode::Enter));
+        a.handle_net_event(spam());
+        assert!(a.chat.lines.iter().all(|l| l.text != "spam"));
+
+        type_str(&mut a, "/unignore bob");
+        a.handle_key(key(KeyCode::Enter));
+        a.handle_net_event(spam());
+        assert!(a.chat.lines.iter().any(|l| l.text == "spam"));
     }
 }

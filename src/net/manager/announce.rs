@@ -5,13 +5,17 @@
 use super::*;
 
 impl Actor {
-    pub(super) fn handle_announcement(&mut self, ann: Announcement) {
+    pub(super) async fn handle_announcement(&mut self, ann: Announcement) {
         // Bound the cache against announcement floods.
         if self.seen_announcements.len() >= MAX_SEEN_ANNOUNCEMENTS {
             self.seen_announcements.clear();
         }
         self.seen_announcements
             .insert(ann.code_hash.clone(), (Instant::now(), ann.clone()));
+        // Echo beacons also feed probe candidacy / split-brain handling.
+        if ann.kind == AnnKind::Echo {
+            self.handle_echo_announcement(ann.clone()).await;
+        }
         let mut i = 0;
         while i < self.pending_joins.len() {
             if self.pending_joins[i].code_hash == ann.code_hash {
@@ -36,6 +40,12 @@ impl Actor {
                 addr: SocketAddr::new(self.announce_ip, ch.tcp_port),
                 member_count: ch.members.len() as u32,
                 ts: now_ts(),
+                kind: if ch.is_echo {
+                    AnnKind::Echo
+                } else {
+                    AnnKind::Room
+                },
+                echo: ch.echo,
             })
             .collect();
         let _ = self.disc_update_tx.try_send(list.clone());

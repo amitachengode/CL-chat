@@ -34,6 +34,47 @@ pub fn should_destroy(ever_established: bool, current_members: usize) -> bool {
     ever_established && current_members == 0
 }
 
+/// Assign a unique display nickname inside a room: if `base` (already
+/// sanitized) collides case-insensitively with an existing member, append
+/// `-2`, `-3`, … until free. Deterministic — the first suffix that is
+/// unused wins, so two joiners racing the same name still resolve
+/// consistently per arrival order.
+pub fn unique_nickname<'a>(base: &str, existing: impl Iterator<Item = &'a str>) -> String {
+    let taken: std::collections::HashSet<String> = existing.map(|n| n.to_lowercase()).collect();
+    if !taken.contains(&base.to_lowercase()) {
+        return base.to_string();
+    }
+    for i in 2.. {
+        let candidate = format!("{base}-{i}");
+        if !taken.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Sliding-window rate limit check. `times` holds the member's recent send
+/// timestamps; entries older than `window` are evicted. Returns true when
+/// the message should be dropped (limit reached).
+pub fn rate_limited(
+    times: &mut std::collections::VecDeque<std::time::Instant>,
+    now: std::time::Instant,
+    max: usize,
+    window: std::time::Duration,
+) -> bool {
+    while times
+        .front()
+        .is_some_and(|t| now.duration_since(*t) > window)
+    {
+        times.pop_front();
+    }
+    if times.len() >= max {
+        return true;
+    }
+    times.push_back(now);
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +112,46 @@ mod tests {
         assert!(!should_destroy(true, 1));
         assert!(should_destroy(true, 0));
         assert!(!should_destroy(false, 2));
+    }
+
+    #[test]
+    fn nickname_dedup() {
+        let existing = ["alice".to_string(), "bob".to_string(), "bob-2".to_string()];
+        let it = || existing.iter().map(|s| s.as_str());
+        assert_eq!(unique_nickname("carol", it()), "carol");
+        // Case-insensitive collision.
+        assert_eq!(unique_nickname("ALICE", it()), "ALICE-2");
+        assert_eq!(unique_nickname("bob", it()), "bob-3");
+        // "bob-2" is taken too -> next suffix.
+        assert_eq!(unique_nickname("BOB-2", it()), "BOB-2-2");
+    }
+
+    #[test]
+    fn rate_limit_window() {
+        use std::time::{Duration, Instant};
+        let mut times = std::collections::VecDeque::new();
+        let t0 = Instant::now();
+        // 5 allowed, 6th dropped inside a 2s window.
+        for i in 0..5 {
+            assert!(!rate_limited(
+                &mut times,
+                t0 + Duration::from_millis(i * 100),
+                5,
+                Duration::from_secs(2)
+            ));
+        }
+        assert!(rate_limited(
+            &mut times,
+            t0 + Duration::from_millis(500),
+            5,
+            Duration::from_secs(2)
+        ));
+        // After the window slides past the oldest entries, sends are allowed.
+        assert!(!rate_limited(
+            &mut times,
+            t0 + Duration::from_secs(3),
+            5,
+            Duration::from_secs(2)
+        ));
     }
 }

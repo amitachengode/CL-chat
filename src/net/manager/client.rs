@@ -92,6 +92,17 @@ impl Actor {
 
     // -- orphan recovery ----------------------------------------------------
 
+    /// Our connection dropped (or went silent). Echo Chambers have no stable
+    /// host — re-probe and rejoin/create; rooms use orphan recovery.
+    pub(super) fn client_lost(&mut self, client: ClientConn) {
+        if client.is_echo {
+            info!("echo connection lost — re-probing for a chamber");
+            self.join_echo();
+        } else {
+            self.orphan_room(client);
+        }
+    }
+
     /// Our connection dropped unexpectedly. Rather than reporting
     /// `Disconnected` immediately, record the room and let [`Self::orphan_step`]
     /// try to rejoin it (another member may re-host) or re-host it ourselves.
@@ -186,7 +197,7 @@ impl Actor {
             .create_channel(max_capacity, Some(code.clone()), false)
             .await
         {
-            Ok((code, port, _cap)) => {
+            Ok((code, port, _cap, _id)) => {
                 info!(%code, "re-hosted orphaned room");
                 if std::env::var("CLCHAT_ORPHAN_DEBUG").is_ok() {
                     eprintln!("orphan: re-hosted on port {port}");
@@ -234,11 +245,14 @@ impl Actor {
                     reader,
                     code: ack.code.clone(),
                     max_capacity: ack.max_capacity,
+                    is_echo: ack.is_echo,
                 });
-                // A successful (re)join ends orphan recovery.
+                // A successful (re)join ends orphan recovery and echo retries.
                 self.orphan = None;
+                self.echo_join_retries = 0;
                 self.emit(NetEvent::Joined {
                     max_capacity: ack.max_capacity,
+                    is_echo: ack.is_echo,
                     code: ack.code,
                     member_id: ack.member_id,
                     members: ack.members,
@@ -253,6 +267,11 @@ impl Actor {
                     if let Some(o) = self.orphan.as_mut() {
                         o.auto_join = false;
                     }
+                } else if self.echo_join_retries > 0 {
+                    // Echo join hit a stale beacon — re-probe; a dead
+                    // chamber won't be fresh next window, so we create one.
+                    self.echo_join_retries -= 1;
+                    self.join_echo();
                 } else {
                     self.emit(NetEvent::JoinFailed(e));
                 }

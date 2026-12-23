@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use super::channel;
 use super::code;
-use super::discovery::{self, Announcement, DiscoveryConfig};
+use super::discovery::{
+    self, AnnKind, Announcement, DiscoveryConfig, DiscoveryEvent, EchoMeta, EchoProbe,
+};
 use super::protocol::{
     self, ChatMessage, Envelope, HandshakeAck, HandshakeReject, HandshakeReq, Heartbeat,
     MemberInfo, RejectReason, SystemKind, SystemMessage,
@@ -26,6 +28,7 @@ use super::transport;
 
 mod announce;
 mod client;
+mod echo;
 mod host;
 mod tasks;
 
@@ -78,6 +81,9 @@ pub enum NetCommand {
     },
     /// Resolve `code` via LAN discovery and join it.
     JoinChannel { code: String, nickname: String },
+    /// Join the LAN-wide Echo Chamber: probe for a live beacon, join the
+    /// deterministic winner, or create+beacon a new chamber locally.
+    JoinEcho { nickname: String },
     /// Join `code` at a known address, bypassing discovery (tests/admin).
     JoinDirect {
         code: String,
@@ -120,11 +126,13 @@ pub enum NetEvent {
     ChannelCreated {
         code: String,
         max_capacity: Option<u16>,
+        is_echo: bool,
         addr: SocketAddr,
     },
     /// Our client connection completed the handshake.
     Joined {
         max_capacity: Option<u16>,
+        is_echo: bool,
         code: String,
         member_id: Uuid,
         members: Vec<MemberInfo>,
@@ -180,6 +188,7 @@ impl NetEndpoints {
             inbound_tx,
             inbound_rx,
             discovery_handle.update_tx,
+            discovery_handle.probe_tx,
             discovery_handle.events,
             announce_ip,
         );
@@ -223,24 +232,37 @@ fn outbound_ip(target: SocketAddr) -> IpAddr {
 struct Channel {
     id: Uuid,
     /// Immutable connection code (normalized). Never mutated after creation.
+    /// Echo Chambers use the fixed sentinel [`ECHO_CODE`].
     code: String,
     code_hash: String,
     /// Participant limit chosen at creation; `None` = unlimited.
     max_capacity: Option<u16>,
+    /// True for the LAN-wide Echo Chamber lobby.
+    is_echo: bool,
+    /// Echo tie-breaker identity (created_at_ms + node_id), `Some` iff
+    /// `is_echo`.
+    echo: Option<EchoMeta>,
     /// TCP listen port (bound on 0.0.0.0).
     tcp_port: u16,
     accept_task: JoinHandle<()>,
     members: HashMap<Uuid, Member>,
     /// Becomes true on first member join; gates zero-member destruction.
     ever_established: bool,
+    /// Chat rate limit: max `rate_max` messages per `rate_window` per member.
+    rate_max: usize,
+    rate_window: Duration,
 }
 
 struct Member {
     info: MemberInfo,
+    /// The nickname the member joined with (pre-dedup). Chat frames carrying
+    /// exactly this name are rewritten to `info.nickname` so display-name
+    /// dedup suffixes stay consistent; post-`/nick` names pass through.
+    join_nick: String,
     out: mpsc::Sender<Envelope>,
     last_seen: Instant,
     reader: JoinHandle<()>,
-    /// Timestamps of recent chat messages for rate limiting (1s window).
+    /// Timestamps of recent chat messages for rate limiting.
     chat_times: VecDeque<Instant>,
 }
 
@@ -256,6 +278,9 @@ struct ClientConn {
     /// re-host if this connection drops unexpectedly.
     code: String,
     max_capacity: Option<u16>,
+    /// True for the Echo Chamber — recovery re-probes instead of using the
+    /// orphaned-room rehost path (echo has no stable code/host).
+    is_echo: bool,
 }
 
 /// A room we were disconnected from unexpectedly. The actor tries to rejoin
@@ -292,6 +317,15 @@ struct PendingJoin {
     code_hash: String,
     created: Instant,
     reply: oneshot::Sender<Result<SocketAddr, JoinError>>,
+}
+
+/// Echo Chamber probe in progress. Beacons heard during the window are
+/// collected as candidates; at the deadline we join the deterministic
+/// winner or create a chamber locally.
+struct EchoProbeState {
+    deadline: Instant,
+    /// Beacon candidates: (channel endpoint, tie-break meta).
+    candidates: Vec<(SocketAddr, EchoMeta, Uuid)>,
 }
 
 /// Messages produced by connection/discovery tasks for the actor.
@@ -341,7 +375,8 @@ struct Actor {
     inbound_tx: mpsc::Sender<Inbound>,
     inbound_rx: mpsc::Receiver<Inbound>,
     disc_update_tx: mpsc::Sender<Vec<Announcement>>,
-    disc_rx: mpsc::Receiver<Announcement>,
+    disc_probe_tx: mpsc::Sender<EchoProbe>,
+    disc_rx: mpsc::Receiver<DiscoveryEvent>,
     announce_ip: IpAddr,
     nickname: String,
     /// Unique per actor instance; prefixes local-registry files so one
@@ -355,6 +390,12 @@ struct Actor {
     client: Option<ClientConn>,
     /// Room we lost unexpectedly and are trying to recover.
     orphan: Option<OrphanedRoom>,
+    /// In-flight Echo Chamber probe: collecting beacons before deciding
+    /// join-vs-create.
+    echo_probe: Option<EchoProbeState>,
+    /// Re-probe retries left after an echo join attempt fails (stale beacon
+    /// pointed at a dead listener). Zero for non-echo joins.
+    echo_join_retries: u8,
     last_beat: Instant,
 }
 
@@ -364,7 +405,15 @@ const MAX_NICKNAME: usize = 32;
 const PENDING_CONN_TTL: Duration = Duration::from_secs(15);
 const MAX_PENDING_CONNS: usize = 128;
 const MAX_SEEN_ANNOUNCEMENTS: usize = 4096;
-/// Max chat messages per member per second (sliding window).
+/// Echo Chambers use this fixed sentinel code — it never appears in the UI
+/// and is only meaningful between clchat instances.
+pub const ECHO_CODE: &str = "ECHO";
+/// How long `JoinEcho` listens for beacons before creating a chamber.
+const ECHO_PROBE_WINDOW: Duration = Duration::from_millis(1200);
+/// Echo Chamber rate limit: 5 messages per 2 seconds per member.
+const ECHO_RATE_MAX: usize = 5;
+const ECHO_RATE_WINDOW: Duration = Duration::from_secs(2);
+/// Max chat messages per member per second (sliding window) for rooms.
 const CHAT_RATE_LIMIT: usize = 10;
 /// Orphaned-room recovery: first attempt after ~0.8s + rank stagger, retries
 /// every 2s, give up after ~60s.
@@ -385,7 +434,8 @@ impl Actor {
         inbound_tx: mpsc::Sender<Inbound>,
         inbound_rx: mpsc::Receiver<Inbound>,
         disc_update_tx: mpsc::Sender<Vec<Announcement>>,
-        disc_rx: mpsc::Receiver<Announcement>,
+        disc_probe_tx: mpsc::Sender<EchoProbe>,
+        disc_rx: mpsc::Receiver<DiscoveryEvent>,
         announce_ip: IpAddr,
     ) -> Self {
         Self {
@@ -395,6 +445,7 @@ impl Actor {
             inbound_tx,
             inbound_rx,
             disc_update_tx,
+            disc_probe_tx,
             disc_rx,
             announce_ip,
             nickname: String::new(),
@@ -405,6 +456,8 @@ impl Actor {
             seen_announcements: HashMap::new(),
             client: None,
             orphan: None,
+            echo_probe: None,
+            echo_join_retries: 0,
             last_beat: Instant::now(),
         }
     }
@@ -425,8 +478,14 @@ impl Actor {
                 Some(inc) = self.inbound_rx.recv() => {
                     self.handle_inbound(inc).await;
                 }
-                Some(ann) = self.disc_rx.recv() => {
-                    self.handle_announcement(ann);
+                Some(ev) = self.disc_rx.recv() => {
+                    match ev {
+                        DiscoveryEvent::Announce(ann) => self.handle_announcement(ann).await,
+                        DiscoveryEvent::EchoProbe { .. } => {
+                            // Hosts answer probes inside the discovery task;
+                            // the actor only needs announcements.
+                        }
+                    }
                 }
                 _ = sweep.tick() => self.sweep().await,
             }
@@ -465,10 +524,13 @@ impl Actor {
             NetCommand::CreateChannel { .. }
             | NetCommand::JoinChannel { .. }
             | NetCommand::JoinDirect { .. }
+            | NetCommand::JoinEcho { .. }
             | NetCommand::LeaveChannel
             | NetCommand::Shutdown => {
                 self.cancel_pending_joins();
                 self.orphan = None;
+                self.echo_probe = None;
+                self.echo_join_retries = 0;
             }
             NetCommand::CancelJoin => self.cancel_pending_joins(),
             _ => {}
@@ -485,10 +547,11 @@ impl Actor {
                     return true;
                 }
                 match self.create_channel(max_capacity, custom_code, true).await {
-                    Ok((code, port, cap)) => {
+                    Ok((code, port, cap, _id)) => {
                         self.emit(NetEvent::ChannelCreated {
                             code: code.clone(),
                             max_capacity: cap,
+                            is_echo: false,
                             addr: SocketAddr::from(([0, 0, 0, 0], port)),
                         });
                         // Connect to ourselves so hosting counts as membership.
@@ -509,6 +572,10 @@ impl Actor {
             NetCommand::JoinChannel { code, nickname } => {
                 self.nickname = nickname;
                 self.join_by_code(&code);
+            }
+            NetCommand::JoinEcho { nickname } => {
+                self.nickname = nickname;
+                self.join_echo();
             }
             NetCommand::JoinDirect {
                 code,
@@ -574,7 +641,7 @@ impl Actor {
             Inbound::ClientFrame(env) => self.on_client_frame(env),
             Inbound::ClientClosed => {
                 if let Some(client) = self.client.take() {
-                    self.orphan_room(client);
+                    self.client_lost(client);
                 }
             }
         }
@@ -628,6 +695,15 @@ impl Actor {
         // ourselves once our rank's stagger delay has elapsed.
         self.orphan_step().await;
 
+        // Echo Chamber probe window elapsed: join the winner or create one.
+        if self
+            .echo_probe
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.deadline)
+        {
+            self.resolve_echo_probe().await;
+        }
+
         // Client-side silence => assume dead connection (only when not
         // already orphaned — ClientClosed handles that path).
         let client_dead = self
@@ -636,7 +712,7 @@ impl Actor {
             .is_some_and(|c| now.duration_since(c.last_recv) > timeout);
         if client_dead {
             if let Some(client) = self.client.take() {
-                self.orphan_room(client);
+                self.client_lost(client);
             }
         }
 

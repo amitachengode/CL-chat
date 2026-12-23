@@ -107,6 +107,7 @@ impl Node {
                 code,
                 max_capacity,
                 addr,
+                ..
             } => Some((code.clone(), *max_capacity, addr.port())),
             _ => None,
         })
@@ -574,4 +575,78 @@ async fn host_death_rehosts_room() {
     type_str(&mut third.app, &code);
     press(&mut third.app, KeyCode::Enter);
     assert_eq!(third.wait_joined().await, 2);
+}
+
+#[tokio::test]
+async fn echo_chamber_lifecycle() {
+    let a_disco = free_port();
+    let b_disco = free_port();
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path();
+
+    let mut a = Node::spawn(fast_net(a_disco, b_disco, local), "alice").await;
+    let mut b = Node::spawn(fast_net(b_disco, b_disco, local), "alice").await;
+
+    // A probes, hears nothing, creates the chamber and self-joins.
+    select_menu(&mut a.app, 5); // "Echo Chamber (LAN Lobby)"
+    a.wait_for(Duration::from_secs(6), |ev| match ev {
+        NetEvent::ChannelCreated { is_echo, .. } if *is_echo => Some(()),
+        _ => None,
+    })
+    .await;
+    let members = a.wait_joined().await;
+    assert_eq!(members, 1);
+    assert!(a.app.chat.is_echo);
+    a.drain();
+    b.drain();
+
+    // B probes while A's beacon is live: joins without a code. Both used the
+    // nickname "alice" — the host dedups to "alice-2".
+    select_menu(&mut b.app, 5);
+    let members = b.wait_joined().await;
+    assert_eq!(members, 2);
+    assert!(b.app.chat.is_echo);
+    b.drain();
+    a.drain();
+
+    // Chat flows in both directions inside the chamber.
+    type_str(&mut a.app, "echo hello");
+    press(&mut a.app, KeyCode::Enter);
+    b.wait_chat("echo hello").await;
+    a.drain();
+    b.drain();
+
+    type_str(&mut b.app, "echo hi");
+    press(&mut b.app, KeyCode::Enter);
+    a.wait_chat("echo hi").await;
+    a.drain();
+    b.drain();
+
+    // Duplicate nickname was suffixed deterministically.
+    let nicks: Vec<String> = a
+        .app
+        .chat
+        .members
+        .iter()
+        .map(|m| m.nickname.clone())
+        .collect();
+    assert!(nicks.iter().any(|n| n == "alice-2"), "nicks={nicks:?}");
+
+    // Both leave -> chamber empties -> destroyed. A fresh probe must then
+    // create a brand-new chamber (proving the old beacon is gone).
+    type_str(&mut a.app, "/leave");
+    press(&mut a.app, KeyCode::Enter);
+    type_str(&mut b.app, "/leave");
+    press(&mut b.app, KeyCode::Enter);
+    a.drain();
+    b.drain();
+
+    let mut c = Node::spawn(fast_net(free_port(), free_port(), local), "carol").await;
+    select_menu(&mut c.app, 5);
+    c.wait_for(Duration::from_secs(6), |ev| match ev {
+        NetEvent::ChannelCreated { is_echo, .. } if *is_echo => Some(()),
+        NetEvent::Joined { is_echo, .. } if *is_echo => Some(()),
+        _ => None,
+    })
+    .await;
 }
