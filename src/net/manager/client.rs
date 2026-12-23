@@ -152,6 +152,9 @@ impl Actor {
             .is_some_and(|(seen, _)| seen.elapsed() < ANNOUNCE_TTL && *seen > lost_at);
 
         if announced {
+            if std::env::var("CLCHAT_ORPHAN_DEBUG").is_ok() {
+                eprintln!("orphan: fresh announcement -> join {code}");
+            }
             // Someone (re)hosted the room — take the normal join path.
             if let Some(o) = self.orphan.as_mut() {
                 o.auto_join = true;
@@ -176,12 +179,18 @@ impl Actor {
 
         // Re-host the room ourselves. Surviving members see our fresh
         // announcement on their next attempt and rejoin through discovery.
+        if std::env::var("CLCHAT_ORPHAN_DEBUG").is_ok() {
+            eprintln!("orphan: re-hosting {code} (rank {rank})");
+        }
         match self
             .create_channel(max_capacity, Some(code.clone()), false)
             .await
         {
             Ok((code, port, _cap)) => {
                 info!(%code, "re-hosted orphaned room");
+                if std::env::var("CLCHAT_ORPHAN_DEBUG").is_ok() {
+                    eprintln!("orphan: re-hosted on port {port}");
+                }
                 let req = transport::make_handshake_req(&code, &self.nickname);
                 tasks::spawn_client_connect(
                     SocketAddr::from(([127, 0, 0, 1], port)),
@@ -199,6 +208,9 @@ impl Actor {
             }
             Err(e) => {
                 debug!("orphan re-host failed: {e}");
+                if std::env::var("CLCHAT_ORPHAN_DEBUG").is_ok() {
+                    eprintln!("orphan: re-host failed: {e}");
+                }
                 if let Some(o) = self.orphan.as_mut() {
                     o.attempts += 1;
                     o.next_attempt = Instant::now() + ORPHAN_RETRY;
